@@ -91,7 +91,9 @@ public sealed class SignalRFleetNotificationService : IFleetNotificationService
         };
 
         string tenantGroup = $"tenant_{tenantId}";
+        string deviceGroup = $"device_{deviceId}";
         await _hubContext.Clients.Group(tenantGroup).SendAsync("DeviceAlertReceived", payload, cancellationToken);
+        await _hubContext.Clients.Group(deviceGroup).SendAsync("DeviceAlertReceived", payload, cancellationToken);
     }
 
     public async Task NotifyCommandStatusUpdatedAsync(

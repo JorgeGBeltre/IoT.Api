@@ -139,7 +139,11 @@ public sealed class ScriptableUplinkConverter : IUplinkConverter
                     var val = prop.Value.Value;
                     if (val.IsNumber())
                     {
-                        numericMetrics[prop.Key.AsString()] = val.AsNumber();
+                        double num = val.AsNumber();
+                        if (double.IsFinite(num))
+                        {
+                            numericMetrics[prop.Key.AsString()] = num;
+                        }
                     }
                     else if (val.IsBoolean())
                     {

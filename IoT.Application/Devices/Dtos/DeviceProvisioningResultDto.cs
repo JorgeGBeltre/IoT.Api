@@ -55,12 +55,14 @@ public static class DeviceProvisioningBundleBuilder
         string chipId = credentials.ChipId;
         string host = credentials.BrokerHost;
         int port = credentials.BrokerPort;
+        bool useTls = credentials.BrokerTls;
 
         // 1. BLE Schema A (Service 12345678-1234-1234-1234-123456789abc, Char ...0014)
         var bleSchemaA = new Dictionary<string, object?>
         {
             ["server"] = host,
             ["port"] = port,
+            ["tls"] = useTls,
             ["account"] = apiKey,
             ["mqtt_user"] = apiKey,
             ["mqtt_pass"] = apiKey,
@@ -85,6 +87,7 @@ public static class DeviceProvisioningBundleBuilder
         }
         kvParts.Add($"server={SanitizeKv(host)}");
         kvParts.Add($"port={port}");
+        kvParts.Add($"tls={(useTls ? "1" : "0")}");
         kvParts.Add($"account={SanitizeKv(apiKey)}");
         kvParts.Add($"bind_token={SanitizeKv(bindToken)}");
         if (deviceParameters != null && deviceParameters.TryGetValue("apn", out var apnVal) && !string.IsNullOrWhiteSpace(apnVal))
@@ -103,6 +106,7 @@ public static class DeviceProvisioningBundleBuilder
             ["action"] = "provision",
             ["server"] = host,
             ["port"] = port,
+            ["tls"] = useTls,
             ["account"] = apiKey,
             ["apikey"] = apiKey,
             ["devicekey"] = deviceKey,
@@ -125,6 +129,7 @@ public static class DeviceProvisioningBundleBuilder
             ["serverName"] = host,
             ["port"] = port,
             ["mqtt_port"] = port,
+            ["tls"] = useTls,
             ["account"] = apiKey,
             ["mqtt_user"] = apiKey,
             ["mqtt_pass"] = apiKey,
@@ -155,6 +160,7 @@ public static class DeviceProvisioningBundleBuilder
         {
             ["server"] = host,
             ["port"] = port,
+            ["tls"] = useTls,
             ["account"] = apiKey,
             ["mqtt_pass"] = apiKey,
             ["devicekey"] = deviceKey,

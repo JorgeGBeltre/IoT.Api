@@ -94,6 +94,17 @@ public sealed class MultiProtocolTcpGatewayService : BackgroundService, ITcpComm
         }
     }
 
+    public void DisconnectSession(string imei)
+    {
+        if (string.IsNullOrWhiteSpace(imei)) return;
+        if (_activeSessions.TryRemove(imei, out var session))
+        {
+            session.Rejected = true;
+            try { session.Client.Close(); } catch { /* ignore */ }
+            _logger.LogInformation("Sesión TCP desconectada administrativamente para IMEI {Imei}.", imei);
+        }
+    }
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         if (!_configuration.GetValue<bool>("TcpGateway:Enabled", true))
@@ -237,8 +248,23 @@ public sealed class MultiProtocolTcpGatewayService : BackgroundService, ITcpComm
                     break;
                 }
 
+                const int MaxUnauthenticatedBufferBytes = 4096;
+                const int MaxAuthenticatedBufferBytes = 65541;
+                int maxBufferBytes = string.IsNullOrEmpty(session.Imei) ? MaxUnauthenticatedBufferBytes : MaxAuthenticatedBufferBytes;
+                if (frameBuffer.Count + bytesRead > maxBufferBytes)
+                {
+                    _logger.LogWarning(
+                        "Conexión TCP {Family} desde {Endpoint} (IMEI {Imei}) excedió el límite de buffer ({Max} bytes); cerrando.",
+                        handler.Family, endpoint, session.Imei, maxBufferBytes);
+                    session.Rejected = true;
+                    break;
+                }
+
                 session.LastActivityUtc = DateTime.UtcNow;
-                frameBuffer.AddRange(readBuffer.AsSpan(0, bytesRead).ToArray());
+                for (int i = 0; i < bytesRead; i++)
+                {
+                    frameBuffer.Add(readBuffer[i]);
+                }
 
                 while (handler.TryReadFrame(frameBuffer, string.IsNullOrEmpty(session.Imei) ? null : session.Imei, out var outcome) && outcome != null)
                 {
@@ -340,10 +366,10 @@ public sealed class MultiProtocolTcpGatewayService : BackgroundService, ITcpComm
             using var scope = _scopeFactory.CreateSystemScope();
             var deviceRepo = scope.ServiceProvider.GetRequiredService<IDeviceRepository>();
             var current = await deviceRepo.GetByChipIdGlobalAsync(session.Imei, cancellationToken);
-            if (current is null || current.AdminStatus != DeviceAdminStatus.Active)
+            if (current is null || current.AdminStatus != DeviceAdminStatus.Active || current.HasMqttApiKey)
             {
                 session.Rejected = true;
-                _logger.LogWarning("Sesión TCP {Family} IMEI {Imei} revocada/suspendida en caliente; cerrando sin ACK.", handler.Family, session.Imei);
+                _logger.LogWarning("Sesión TCP {Family} IMEI {Imei} revocada, suspendida o migrada a ApiKey MQTT en caliente; cerrando sin ACK.", handler.Family, session.Imei);
                 return;
             }
             session.LastAuthCheckUtc = DateTime.UtcNow;
@@ -390,7 +416,8 @@ public sealed class MultiProtocolTcpGatewayService : BackgroundService, ITcpComm
                         outcome.IngestTopic,
                         outcome.IngestPayload,
                         Source: $"tcp-{handler.Family.ToLowerInvariant()}",
-                        TransportProtocol: string.IsNullOrEmpty(outcome.TransportProtocol) ? null : outcome.TransportProtocol),
+                        TransportProtocol: string.IsNullOrEmpty(outcome.TransportProtocol) ? null : outcome.TransportProtocol,
+                        TransportDeviceIdentifier: session.Imei),
                         cancellationToken);
 
                     if (result.IsFailure)

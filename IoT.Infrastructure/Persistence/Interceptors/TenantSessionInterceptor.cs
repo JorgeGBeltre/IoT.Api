@@ -49,6 +49,24 @@ public sealed class TenantSessionInterceptor : DbConnectionInterceptor
         await ConfigureSessionAsync(connection, cancellationToken);
     }
 
+    public override InterceptionResult ConnectionClosing(
+        DbConnection connection,
+        ConnectionEventData eventData,
+        InterceptionResult result)
+    {
+        ResetSession(connection);
+        return result;
+    }
+
+    public override async ValueTask<InterceptionResult> ConnectionClosingAsync(
+        DbConnection connection,
+        ConnectionEventData eventData,
+        InterceptionResult result)
+    {
+        await ResetSessionAsync(connection);
+        return result;
+    }
+
     public override void ConnectionClosed(
         DbConnection connection,
         ConnectionEndEventData eventData)

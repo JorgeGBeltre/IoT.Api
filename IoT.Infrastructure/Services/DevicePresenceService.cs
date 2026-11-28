@@ -17,6 +17,7 @@ public sealed class DevicePresenceService : IDevicePresenceService
     private readonly IDeviceRepository _deviceRepository;
     private readonly IUnitOfWork _unitOfWork;
     private readonly IFleetNotificationService? _notificationService;
+    private readonly IMqttClientMap? _mqttClientMap;
     private readonly ILogger<DevicePresenceService> _logger;
     private readonly IConfiguration _configuration;
 
@@ -25,13 +26,15 @@ public sealed class DevicePresenceService : IDevicePresenceService
         IUnitOfWork unitOfWork,
         ILogger<DevicePresenceService> logger,
         IConfiguration configuration,
-        IFleetNotificationService? notificationService = null)
+        IFleetNotificationService? notificationService = null,
+        IMqttClientMap? mqttClientMap = null)
     {
         _deviceRepository = deviceRepository;
         _unitOfWork = unitOfWork;
         _logger = logger;
         _configuration = configuration;
         _notificationService = notificationService;
+        _mqttClientMap = mqttClientMap;
     }
 
     public async Task<int> CheckAndMarkOfflineDevicesAsync(TimeSpan? defaultGracePeriod = null, CancellationToken cancellationToken = default)
@@ -43,11 +46,20 @@ public sealed class DevicePresenceService : IDevicePresenceService
         var staleDevices = await _deviceRepository.GetOnlineDevicesOlderThanAsync(cutoff, cancellationToken);
         if (staleDevices.Count == 0) return 0;
 
-        _logger.LogInformation("Dispositivos sin comunicación desde antes de {Cutoff:u}: {Count}. Cambiando a Offline.", cutoff, staleDevices.Count);
+        _logger.LogInformation("Dispositivos sin comunicación desde antes de {Cutoff:u}: {Count}. Verificando sesiones activas.", cutoff, staleDevices.Count);
 
         int updatedCount = 0;
         foreach (var device in staleDevices)
         {
+            if (_mqttClientMap is not null)
+            {
+                string? activeClientId = await _mqttClientMap.GetClientIdAsync(device.ChipId, cancellationToken);
+                if (!string.IsNullOrWhiteSpace(activeClientId))
+                {
+                    continue;
+                }
+            }
+
             device.SetOperationalStatus(DeviceOperationalStatus.Offline);
             _deviceRepository.Update(device);
             updatedCount++;

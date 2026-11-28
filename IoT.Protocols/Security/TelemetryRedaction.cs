@@ -23,7 +23,8 @@ public static class TelemetryRedaction
     {
         "password", "passwd", "contrasena", "contraseña", "secret", "token",
         "apikey", "api_key", "privatekey", "private_key", "credential",
-        "authorization", "bearer", "psk", "passphrase"
+        "authorization", "bearer", "psk", "passphrase",
+        "device_key", "devicekey", "ota_hmac_key", "otahmackey", "bind_token", "bindtoken"
     };
 
     /// <summary>

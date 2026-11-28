@@ -27,8 +27,10 @@ public sealed class MqttConnectionInfoProvider : IMqttConnectionInfoProvider
         string? host = configuration["MqttBroker:PublicHost"];
         PublicHost = string.IsNullOrWhiteSpace(host) ? "localhost" : host.Trim();
 
-        Port = int.TryParse(configuration["MqttBroker:Port"], out var p) ? p : 1883;
         Tls = bool.TryParse(configuration["MqttBroker:Tls"], out var t) && t;
+        Port = Tls
+            ? (int.TryParse(configuration["MqttBroker:TlsPort"], out var tp) ? tp : 8883)
+            : (int.TryParse(configuration["MqttBroker:Port"], out var p) ? p : 1883);
     }
 
     /// <summary>

@@ -58,7 +58,7 @@ public sealed class LanZeroconfConnectorService : ILanZeroconfConnectorService
 
     public Result ValidateLanTargetHost(string host, int port)
     {
-        if (_configuration != null && !_configuration.GetValue<bool>("LanConnector:Enabled", true))
+        if (_configuration != null && !_configuration.GetValue<bool>("LanConnector:Enabled", false))
         {
             return Result.Failure(new Error("LanConnector.Disabled", "El conector LAN del servidor está deshabilitado en este entorno."));
         }
@@ -79,7 +79,7 @@ public sealed class LanZeroconfConnectorService : ILanZeroconfConnectorService
             return Result.Failure(new Error("LanConnector.InvalidHost", "El host local no debe incluir esquema, ruta ni credenciales."));
         }
 
-        // Permitir nombres mDNS .local (p.ej. VESIS_A1B2C3.local)
+        // Permitir nombres mDNS .local (p.ej. VESIS_A1B2C3.local); ConnectCallback valida la IP resuelta.
         if (trimmed.EndsWith(".local", StringComparison.OrdinalIgnoreCase) && trimmed.Length <= 64)
         {
             return Result.Success();
@@ -92,6 +92,23 @@ public sealed class LanZeroconfConnectorService : ILanZeroconfConnectorService
                 "Sólo se permiten direcciones IPv4 privadas de red local (192.168.x.x, 10.x.x.x, 172.16-31.x.x) o nombres mDNS '.local'."));
         }
 
+        if (!IsAllowedLanIpAddress(ip, _configuration))
+        {
+            return Result.Failure(new Error(
+                "LanConnector.DisallowedIpRange",
+                "Por seguridad (anti-SSRF), el conector LAN sólo se comunica con direcciones IPv4 privadas RFC1918 autorizadas."));
+        }
+
+        return Result.Success();
+    }
+
+    public static bool IsAllowedLanIpAddress(IPAddress ip, IConfiguration? configuration = null)
+    {
+        if (ip.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork)
+        {
+            return false;
+        }
+
         byte[] octets = ip.GetAddressBytes();
         bool isPrivateRfc1918 =
             octets[0] == 10 ||
@@ -100,12 +117,22 @@ public sealed class LanZeroconfConnectorService : ILanZeroconfConnectorService
 
         if (!isPrivateRfc1918)
         {
-            return Result.Failure(new Error(
-                "LanConnector.DisallowedIpRange",
-                "Por seguridad (anti-SSRF), el conector LAN sólo se comunica con direcciones IPv4 privadas RFC1918 (10.x.x.x, 172.16-31.x.x, 192.168.x.x)."));
+            return false;
         }
 
-        return Result.Success();
+        if (configuration is not null)
+        {
+            var allowedPrefixes = configuration.GetSection("LanConnector:AllowedIpPrefixes").Get<string[]>();
+            if (allowedPrefixes is { Length: > 0 })
+            {
+                string ipText = ip.ToString();
+                return allowedPrefixes.Any(p =>
+                    !string.IsNullOrWhiteSpace(p) &&
+                    ipText.StartsWith(p.Trim(), StringComparison.Ordinal));
+            }
+        }
+
+        return true;
     }
 
     public async Task<Result<LanDeviceProbeResultDto>> ProbeDeviceAsync(
@@ -275,7 +302,7 @@ public sealed class LanZeroconfConnectorService : ILanZeroconfConnectorService
                 DeviceErrorCode: deviceError,
                 Encrypted: encrypt,
                 DecryptedDataJson: ok ? decryptedData : null,
-                RawResponseJson: response.IsSuccessStatusCode ? rawResp : null,
+                RawResponseJson: null,
                 ErrorMessage: ok ? null : $"HTTP {(int)response.StatusCode}, error={deviceError}"));
         }
         catch (Exception ex)
@@ -362,7 +389,7 @@ public sealed class LanZeroconfConnectorService : ILanZeroconfConnectorService
                 PulseWidthMs: pulseWidth,
                 SledOnline: sledOnline,
                 RssiDbm: rssi,
-                RawResponseJson: rawJson);
+                RawResponseJson: null);
         }
         catch (Exception ex)
         {
@@ -371,7 +398,7 @@ public sealed class LanZeroconfConnectorService : ILanZeroconfConnectorService
                 Host: host,
                 Port: port,
                 Mode: mode,
-                RawResponseJson: rawJson,
+                RawResponseJson: null,
                 ErrorMessage: $"Respuesta recibida pero no se pudo decodificar JSON: {ex.Message}");
         }
     }

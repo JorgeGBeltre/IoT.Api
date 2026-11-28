@@ -5,6 +5,7 @@ using IoT.Domain.Repositories;
 using MediatR;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
 
 namespace IoT.Api.Controllers;
 
@@ -14,7 +15,7 @@ namespace IoT.Api.Controllers;
 /// TEMPORAL que se muestra UNA sola vez. El recorte por subárbol lo aplican la RLS de PostgreSQL y el
 /// código del handler (igual que el CRUD de Customer). Controlador fino: media a MediatR / repositorio.
 /// </summary>
-[Authorize(Policy = AuthorizationPolicies.TenantAdmin)]
+[Authorize(Policy = AuthorizationPolicies.CustomerAdmin)]
 [RequireTenantDataPlane]
 [ApiController]
 [Route("api/v1/users")]
@@ -102,6 +103,7 @@ public sealed class UsersController : ControllerBase
     }
 
     [HttpPost]
+    [EnableRateLimiting("AuthRateLimit")]
     [Authorize(Policy = AuthorizationPolicies.CustomerAdmin)]
     [ProducesResponseType(StatusCodes.Status201Created)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]

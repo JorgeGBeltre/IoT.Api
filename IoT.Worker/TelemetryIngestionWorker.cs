@@ -235,11 +235,33 @@ public sealed class TelemetryIngestionWorker : BackgroundService
             return null;
         }
 
+        string? deviceIdentifier = ExtractDeviceIdentifierFromAckTopic(topic);
+
         return new AcknowledgeDeviceCommand(
             CommandId: commandId,
             ClientRequestId: clientRequestId,
             Status: status,
             ResultPayload: result,
-            ErrorMessage: error);
+            ErrorMessage: error,
+            DeviceIdentifier: deviceIdentifier);
+    }
+
+    private static string? ExtractDeviceIdentifierFromAckTopic(string topic)
+    {
+        if (string.IsNullOrWhiteSpace(topic)) return null;
+        var parts = topic.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length >= 4 && parts[0].Equals("devices", StringComparison.OrdinalIgnoreCase) &&
+            parts[2].Equals("commands", StringComparison.OrdinalIgnoreCase))
+        {
+            return parts[1];
+        }
+
+        if (parts.Length >= 4 && parts[1].Equals("cmd", StringComparison.OrdinalIgnoreCase) &&
+            parts[3].Equals("ack", StringComparison.OrdinalIgnoreCase))
+        {
+            return parts[2];
+        }
+
+        return null;
     }
 }

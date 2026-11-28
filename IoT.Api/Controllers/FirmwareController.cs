@@ -49,7 +49,18 @@ public sealed class FirmwareController : ControllerBase
         if (result.IsFailure)
             return BadRequest(new { error = result.Error.Message });
 
-        return Ok(result.Value);
+        bool canManageFirmware = _authorizationService is not null
+            ? (await _authorizationService.AuthorizeAsync(User, null, AuthorizationPolicies.FirmwareManage)).Succeeded
+            : AuthorizationPolicies.HasPermissionOrRole(
+                User,
+                IoT.Domain.Common.StandardPermissions.FirmwareManage,
+                AuthorizationPolicies.DefaultFirmwareManageRoles);
+
+        var payload = canManageFirmware
+            ? result.Value
+            : result.Value.Select(r => r with { Src = string.Empty, UpdatedFromIp = null }).ToList();
+
+        return Ok(payload);
     }
 
     /// <summary>

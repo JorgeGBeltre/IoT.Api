@@ -136,13 +136,19 @@ public static class OtaChunker
     /// ÚLTIMO trozo pegado en el broker; cualquier equipo que reconectase después recibía
     /// ese trozo suelto en vez del primero. No se replica.
     /// </summary>
+    public static string HmacSha256Hex(ReadOnlySpan<byte> keyBytes, ReadOnlySpan<byte> firmware) =>
+        Convert.ToHexString(HMACSHA256.HashData(keyBytes, firmware)).ToLowerInvariant();
+
     public static string BuildChunkPayload(
         string firmwareVersion,
         int partIndex,
         int totalParts,
         ReadOnlySpan<byte> chunk,
         string sha256Hex,
-        DateTime timestampUtc)
+        DateTime timestampUtc,
+        string? hmacSigHex = null,
+        string? ecdsaSigBase64 = null,
+        string? targetModel = null)
     {
         if (string.IsNullOrWhiteSpace(firmwareVersion))
             throw new ArgumentException("El dispositivo descarta en silencio un mensaje sin firmware_version.", nameof(firmwareVersion));
@@ -170,6 +176,18 @@ public static class OtaChunker
             if (!string.IsNullOrWhiteSpace(sha256Hex))
             {
                 writer.WriteString("sha256", sha256Hex);
+            }
+            if (!string.IsNullOrWhiteSpace(hmacSigHex))
+            {
+                writer.WriteString("hmac_sig", hmacSigHex);
+            }
+            if (!string.IsNullOrWhiteSpace(ecdsaSigBase64))
+            {
+                writer.WriteString("ecdsa_sig", ecdsaSigBase64);
+            }
+            if (!string.IsNullOrWhiteSpace(targetModel))
+            {
+                writer.WriteString("target_model", targetModel);
             }
             writer.WriteEndObject();
 

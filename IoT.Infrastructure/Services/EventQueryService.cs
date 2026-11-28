@@ -117,14 +117,26 @@ public sealed class EventQueryService : IEventQueryService
                 auditQuery = auditQuery.Where(a => a.TimestampUtc <= toUtc.Value);
             }
 
-            // Si está acotado a un dispositivo, filtramos por su ChipId o Nombre
+            // Si está acotado a un dispositivo, filtramos estrictamente por su ChipId o DeviceId
+            // (nunca por subcadena de Name, que permite nombres cortos como "a" y filtra AuditLogs ajenos).
+            string? targetIdToken = deviceId.HasValue ? deviceId.Value.ToString() : null;
             if (deviceId.HasValue)
             {
                 var targetDev = visibleDevices[deviceId.Value];
                 auditQuery = auditQuery.Where(a =>
                     a.Username == targetDev.ChipId ||
                     a.Details.Contains(targetDev.ChipId) ||
-                    a.Details.Contains(targetDev.Name));
+                    (targetIdToken != null && a.Details.Contains(targetIdToken)));
+            }
+            else
+            {
+                // En consultas globales, sólo se incluyen entradas asociadas a dispositivos visibles
+                // o alertas operativas (las acciones administrativas de usuarios/tenants viven en AuditController bajo TenantAdmin).
+                auditQuery = auditQuery.Where(a =>
+                    a.Action.StartsWith("Device") ||
+                    a.Action.StartsWith("Alert") ||
+                    a.Action.StartsWith("Firmware") ||
+                    a.Action.StartsWith("Command"));
             }
 
             var logs = await auditQuery
@@ -168,7 +180,9 @@ public sealed class EventQueryService : IEventQueryService
                 {
                     foreach (var dev in visibleDevices.Values)
                     {
-                        if (a.Username == dev.ChipId || a.Details.Contains(dev.ChipId))
+                        if (a.Username == dev.ChipId ||
+                            a.Details.Contains(dev.ChipId) ||
+                            a.Details.Contains(dev.Id.ToString(), StringComparison.OrdinalIgnoreCase))
                         {
                             matchedDeviceId = dev.Id;
                             matchedName = dev.Name;
@@ -177,9 +191,7 @@ public sealed class EventQueryService : IEventQueryService
                         }
                     }
 
-                    bool isSubtreeScoped = _tenantContext?.CustomerSubtreeIds is not null
-                        || (!string.IsNullOrWhiteSpace(_tenantContext?.CustomerPath) && _tenantContext.CustomerPath.Contains('.'));
-                    if (isSubtreeScoped && matchedDeviceId is null)
+                    if (matchedDeviceId is null)
                     {
                         continue;
                     }

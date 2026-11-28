@@ -258,10 +258,10 @@ public class RoleBasedAuthorizationPoliciesTests
     }
 
     [Fact]
-    public void UsersController_RequiresTenantAdminPolicy()
+    public void UsersController_RequiresCustomerAdminPolicy()
     {
         typeof(UsersController).GetCustomAttribute<AuthorizeAttribute>()!
-            .Policy.Should().Be(AuthorizationPolicies.TenantAdmin);
+            .Policy.Should().Be(AuthorizationPolicies.CustomerAdmin);
     }
 
     [Fact]

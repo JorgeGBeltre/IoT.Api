@@ -14,4 +14,10 @@ public interface ITcpCommandGateway
     /// Sends a binary command packet (Protocol 0x80) to the connected device.
     /// </summary>
     Task<bool> SendCommandAsync(string imei, string commandText, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Terminates any active unauthenticated/IMEI-only TCP session for the given ChipId/IMEI
+    /// (for example when a per-device MQTT API key is minted or rotated).
+    /// </summary>
+    void DisconnectSession(string imei) { }
 }

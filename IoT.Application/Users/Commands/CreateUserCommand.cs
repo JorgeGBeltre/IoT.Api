@@ -4,9 +4,7 @@ using IoT.Domain.Common;
 using IoT.Domain.Entities;
 using IoT.Domain.Repositories;
 using MediatR;
-using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
-using Npgsql;
 
 namespace IoT.Application.Users.Commands;
 
@@ -215,14 +213,12 @@ public sealed class CreateUserCommandHandler : IRequestHandler<CreateUserCommand
         {
             await _unitOfWork.SaveChangesAsync(cancellationToken);
         }
-        catch (DbUpdateException ex)
-            when (ex.InnerException is PostgresException pg && pg.SqlState == PostgresErrorCodes.UniqueViolation)
+        catch (UniqueConstraintViolationException)
         {
             // DEFENSA TOCTOU / CARRERA: entre el pre-check y el INSERT otra transacción pudo insertar el
             // mismo username, o dos altas concurrentes del mismo username compiten. El índice único
-            // (TenantId, Username) rechaza la segunda con SQLSTATE 23505. Se traduce al fallo de negocio
-            // User.UsernameTaken (el controlador lo mapea a 400) en vez de propagar un 500 genérico, de
-            // modo que el resultado observable es SIEMPRE un 400 limpio. No se registra la contraseña.
+            // (TenantId, Username) rechaza la segunda con SQLSTATE 23505 traducido por IUnitOfWork al fallo
+            // de negocio User.UsernameTaken (el controlador lo mapea a 400) sin acoplar Application a EF/Npgsql.
             _logger.LogWarning(
                 "Alta de usuario '{Username}' rechazada por colisión de unicidad (23505) detectada en el guardado.",
                 username);
@@ -231,12 +227,12 @@ public sealed class CreateUserCommandHandler : IRequestHandler<CreateUserCommand
                 $"Ya existe un usuario con el nombre '{username}' en el tenant."));
         }
 
-        // Construir enlace de invitación para fijar contraseña
+        // Construir enlace de invitación para fijar contraseña (incluye tenantId para resolución exacta)
         string? invitationLink = null;
         var baseUrl = _emailService?.ClientAppUrl ?? "http://localhost:3000";
         if (!string.IsNullOrWhiteSpace(rawResetToken) && !string.IsNullOrWhiteSpace(user.Email))
         {
-            invitationLink = $"{baseUrl.TrimEnd('/')}/login?email={Uri.EscapeDataString(user.Email)}&token={Uri.EscapeDataString(rawResetToken)}";
+            invitationLink = $"{baseUrl.TrimEnd('/')}/login?email={Uri.EscapeDataString(user.Email)}&token={Uri.EscapeDataString(rawResetToken)}&tenantId={tenantId:D}";
         }
 
         // Envío de correo de invitación asíncrono / best-effort (no revierte la creación si SMTP falla)

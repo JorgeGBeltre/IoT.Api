@@ -45,7 +45,7 @@ using (var scope = host.Services.CreateScope())
     {
         await IoT.Infrastructure.Persistence.RlsStartupGuard.EnsureIsolationEnforcedAsync(
             runtimeConn,
-            env.IsProduction(),
+            !env.IsDevelopment() && !env.IsEnvironment("Testing"),
             config.GetValue<bool>("Platform:Rls:Enforce", false),
             sp.GetRequiredService<ILoggerFactory>().CreateLogger("IoT.Infrastructure.Persistence.RlsStartupGuard"));
     }

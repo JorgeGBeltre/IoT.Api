@@ -44,6 +44,19 @@ public class ApplicationDbContext : DbContext, IUnitOfWork
     public IReadOnlyCollection<Guid> CustomerSubtreeIds =>
         _tenantContext?.CustomerSubtreeIds ?? Array.Empty<Guid>();
 
+    public override async Task<int> SaveChangesAsync(CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            return await base.SaveChangesAsync(cancellationToken);
+        }
+        catch (DbUpdateException ex)
+            when (ex.InnerException is Npgsql.PostgresException pg && pg.SqlState == Npgsql.PostgresErrorCodes.UniqueViolation)
+        {
+            throw new UniqueConstraintViolationException("Database unique constraint violation.", ex);
+        }
+    }
+
     // Tenant & Devices
     public DbSet<Tenant> Tenants => Set<Tenant>();
     public DbSet<Customer> Customers => Set<Customer>();

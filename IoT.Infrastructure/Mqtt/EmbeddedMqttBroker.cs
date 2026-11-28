@@ -747,7 +747,7 @@ public sealed class EmbeddedMqttBroker : BackgroundService, IMqttPublisher, IMqt
             }
         }
 
-        if (string.IsNullOrWhiteSpace(chipId))
+        if (!authenticatedPerDevice || string.IsNullOrWhiteSpace(chipId))
             chipId = e.ClientId;
 
         // Mitigación CVE-2020-13849 (SlowITe / agotamiento de sesiones por Keep-Alive excesivo
@@ -806,16 +806,23 @@ public sealed class EmbeddedMqttBroker : BackgroundService, IMqttPublisher, IMqt
         // autenticación. Si Redis está caído o lento, una excepción aquí rechazaría TODAS
         // las conexiones de dispositivos (la credencial ya se validó). Se degrada en vez
         // de cortar la ingesta: el dispositivo entra y publica; sólo el push queda ciego.
-        try
+        // Sólo las conexiones autenticadas POR DISPOSITIVO (o modo desarrollo AllowAnonymous
+        // cuando el ClientId no es sesión de bootstrap de tenant) registran presencia en
+        // IMqttClientMap; una sesión de bootstrap multi-equipo nunca debe sobrescribir ni
+        // desalojar el mapeo mqtt:client:{chipId} de un dispositivo concreto.
+        if (authenticatedPerDevice || (_allowAnonymous && !bootstrapTenantId.HasValue))
         {
-            await _clientMap.SetOrUpdateAsync(chipId, e.ClientId, _clientMapTtl);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex,
-                "No se pudo registrar el mapeo ChipId={ChipId}↔ClientId={ClientId} en Redis; " +
-                "la conexión se acepta pero el push dirigido no funcionará hasta la próxima reconexión.",
-                chipId, e.ClientId);
+            try
+            {
+                await _clientMap.SetOrUpdateAsync(chipId, e.ClientId, _clientMapTtl);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex,
+                    "No se pudo registrar el mapeo ChipId={ChipId}↔ClientId={ClientId} en Redis; " +
+                    "la conexión se acepta pero el push dirigido no funcionará hasta la próxima reconexión.",
+                    chipId, e.ClientId);
+            }
         }
 
         _connectedClientIds[e.ClientId] = 1;

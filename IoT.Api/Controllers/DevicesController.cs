@@ -21,15 +21,18 @@ public sealed class DevicesController : ControllerBase
     private readonly IMediator _mediator;
     private readonly ITenantContext _tenantContext;
     private readonly ILanZeroconfConnectorService? _lanConnector;
+    private readonly IoT.Domain.Repositories.IDeviceAttributeRepository? _attributeRepository;
 
     public DevicesController(
         IMediator mediator,
         ITenantContext tenantContext,
-        ILanZeroconfConnectorService? lanConnector = null)
+        ILanZeroconfConnectorService? lanConnector = null,
+        IoT.Domain.Repositories.IDeviceAttributeRepository? attributeRepository = null)
     {
         _mediator = mediator;
         _tenantContext = tenantContext;
         _lanConnector = lanConnector;
+        _attributeRepository = attributeRepository;
     }
 
     [HttpGet]
@@ -394,14 +397,14 @@ public sealed class DevicesController : ControllerBase
         }
 
         string? resolvedKey = request.DeviceKey;
-        if (string.IsNullOrWhiteSpace(resolvedKey))
+        if (string.IsNullOrWhiteSpace(resolvedKey) && _attributeRepository is not null)
         {
-            var attrsResult = await _mediator.Send(new GetDeviceAttributesQuery(_tenantContext.TenantId, id), cancellationToken);
-            if (attrsResult.IsSuccess)
-            {
-                resolvedKey = attrsResult.Value.Server
-                    .FirstOrDefault(a => string.Equals(a.Key, "device_key", StringComparison.OrdinalIgnoreCase))?.Value;
-            }
+            var serverAttrs = await _attributeRepository.GetByDeviceAndScopeAsync(
+                id,
+                AttributeScope.Server,
+                cancellationToken);
+            resolvedKey = serverAttrs
+                .FirstOrDefault(a => string.Equals(a.Key, "device_key", StringComparison.OrdinalIgnoreCase))?.Value;
         }
 
         string innerJson = request.Data.HasValue && request.Data.Value.ValueKind != JsonValueKind.Undefined

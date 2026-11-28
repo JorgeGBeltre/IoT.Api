@@ -40,6 +40,7 @@ public sealed class UnlinkDeviceCommandHandler : IRequestHandler<UnlinkDeviceCom
     private readonly IMqttPeerEndpointRegistry? _peerEndpointRegistry;
     private readonly IUnlinkedDeviceRegistry? _unlinkedDeviceRegistry;
     private readonly IFleetNotificationService? _notificationService;
+    private readonly ITcpCommandGateway? _tcpCommandGateway;
 
     public UnlinkDeviceCommandHandler(
         IDeviceRepository deviceRepository,
@@ -51,7 +52,8 @@ public sealed class UnlinkDeviceCommandHandler : IRequestHandler<UnlinkDeviceCom
         IMqttClientMap? mqttClientMap = null,
         IMqttPeerEndpointRegistry? peerEndpointRegistry = null,
         IUnlinkedDeviceRegistry? unlinkedDeviceRegistry = null,
-        IFleetNotificationService? notificationService = null)
+        IFleetNotificationService? notificationService = null,
+        ITcpCommandGateway? tcpCommandGateway = null)
     {
         _deviceRepository = deviceRepository;
         _unitOfWork = unitOfWork;
@@ -63,6 +65,7 @@ public sealed class UnlinkDeviceCommandHandler : IRequestHandler<UnlinkDeviceCom
         _peerEndpointRegistry = peerEndpointRegistry;
         _unlinkedDeviceRegistry = unlinkedDeviceRegistry;
         _notificationService = notificationService;
+        _tcpCommandGateway = tcpCommandGateway;
     }
 
     public Task<Result<DeviceUnlinkResultDto>> Handle(UnlinkDeviceCommand request, CancellationToken cancellationToken)
@@ -79,7 +82,8 @@ public sealed class UnlinkDeviceCommandHandler : IRequestHandler<UnlinkDeviceCom
             _unlinkedDeviceRegistry,
             _notificationService,
             allowTransportFlushDelay: _mqttClientMap is not null && _sessionRevoker is not null,
-            cancellationToken);
+            cancellationToken,
+            _tcpCommandGateway);
 
     internal static async Task<Result<DeviceUnlinkResultDto>> ExecuteUnlinkAsync(
         UnlinkDeviceCommand request,
@@ -94,7 +98,8 @@ public sealed class UnlinkDeviceCommandHandler : IRequestHandler<UnlinkDeviceCom
         IUnlinkedDeviceRegistry? unlinkedDeviceRegistry,
         IFleetNotificationService? notificationService,
         bool allowTransportFlushDelay,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        ITcpCommandGateway? tcpCommandGateway = null)
     {
         var device = await deviceRepository.GetByIdAsync(request.DeviceId, cancellationToken);
         if (device is null || device.TenantId != request.TenantId)
@@ -121,13 +126,6 @@ public sealed class UnlinkDeviceCommandHandler : IRequestHandler<UnlinkDeviceCom
                 if (attr.Scope == AttributeScope.Server &&
                     string.Equals(attr.Key, "device_key", StringComparison.OrdinalIgnoreCase) &&
                     !string.IsNullOrWhiteSpace(attr.Value))
-                {
-                    storedDeviceKey = attr.Value.Trim().Trim('"');
-                }
-                else if (attr.Scope == AttributeScope.Client &&
-                         string.Equals(attr.Key, "device_key", StringComparison.OrdinalIgnoreCase) &&
-                         string.IsNullOrWhiteSpace(storedDeviceKey) &&
-                         !string.IsNullOrWhiteSpace(attr.Value))
                 {
                     storedDeviceKey = attr.Value.Trim().Trim('"');
                 }
@@ -250,6 +248,8 @@ public sealed class UnlinkDeviceCommandHandler : IRequestHandler<UnlinkDeviceCom
 
             await sessionRevoker.RevokeSessionAsync(chipId, disconnectReason, cancellationToken);
         }
+
+        tcpCommandGateway?.DisconnectSession(chipId);
 
         if (notificationService is not null)
         {

@@ -264,7 +264,7 @@ public sealed class ProvisionDeviceCommandTests
         bundles.BleSchemaAJson.Should().Contain("\"ssid\":\"PlantaWiFi\"");
         bundles.BleSchemaAJson.Should().Contain("\"account\":\"iotk_PLAINTEXT\"");
         bundles.BleSchemaAJson.Should().Contain("\"bind_token\":\"bt_custom_token_123\"");
-        bundles.BleSchemaAKeyValue.Should().Contain("ssid=PlantaWiFi;pass=WifiPassword123;server=broker.example.com;port=8883;account=iotk_PLAINTEXT;bind_token=bt_custom_token_123;apn=internet.itelcel.com");
+        bundles.BleSchemaAKeyValue.Should().Contain("ssid=PlantaWiFi;pass=WifiPassword123;server=broker.example.com;port=8883;tls=1;account=iotk_PLAINTEXT;bind_token=bt_custom_token_123;apn=internet.itelcel.com");
         bundles.BleSchemaBJson.Should().Contain("\"action\":\"provision\"");
         bundles.SoftApPayloadJson.Should().Contain("\"mqtt_broker\":\"broker.example.com\"");
         bundles.SoftApPayloadJson.Should().Contain("\"devicekey\":\"a2a11068-7a28-411f-8c04-d9637c19b1e2\"");
@@ -570,7 +570,7 @@ public sealed class ProvisionDeviceCommandTests
         bundles.BleSchemaAJson.Should().NotContain("\"password\"");
         bundles.BleSchemaAJson.Should().NotContain("SecretCarrierPass");
         bundles.BleSchemaAJson.Should().Contain("\"apn\":\"internet.claro.com.do\"");
-        bundles.BleSchemaAKeyValue.Should().StartWith("server=broker.example.com;port=8883;account=iotk_PLAINTEXT;bind_token=");
+        bundles.BleSchemaAKeyValue.Should().StartWith("server=broker.example.com;port=8883;tls=1;account=iotk_PLAINTEXT;bind_token=");
         bundles.BleSchemaAKeyValue.Should().Contain(";apn=internet.claro.com.do;apn_user=claro");
         bundles.BleSchemaBJson.Should().NotContain("\"ssid\"");
         bundles.SoftApPayloadJson.Should().NotContain("\"ssid\"");

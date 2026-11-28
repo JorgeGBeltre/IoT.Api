@@ -171,6 +171,39 @@ public sealed class RedisTelemetryStreamService : ITelemetryQueuePublisher, ITel
         await EnsureConsumerGroupCreatedAsync(db, streamKey);
         await EnsureWakeSubscriptionAsync();
 
+        StreamEntry[]? reclaimedEntries = null;
+        try
+        {
+            var claimed = await db.StreamAutoClaimAsync(
+                streamKey,
+                _consumerGroup,
+                _consumerName,
+                60_000,
+                "0-0",
+                50);
+            reclaimedEntries = claimed.ClaimedEntries;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Notice while reclaiming idle PEL entries on Redis Stream {StreamKey}.", streamKey);
+        }
+
+        if (reclaimedEntries is { Length: > 0 })
+        {
+            foreach (var pendingEntry in reclaimedEntries)
+            {
+                var pendingItem = ParseStreamEntry(pendingEntry);
+                if (pendingItem is not null)
+                {
+                    yield return new TelemetryQueueMessage(pendingEntry.Id.ToString(), partition, pendingItem);
+                }
+                else
+                {
+                    await db.StreamAcknowledgeAsync(streamKey, _consumerGroup, pendingEntry.Id);
+                }
+            }
+        }
+
         while (!cancellationToken.IsCancellationRequested)
         {
             StreamEntry[]? entries = null;

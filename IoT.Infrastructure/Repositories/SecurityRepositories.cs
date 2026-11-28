@@ -55,7 +55,23 @@ public sealed class UserRepository : IUserRepository
         return await _context.Users
             .Include(u => u.Role)
             .IgnoreQueryFilters()
-            .FirstOrDefaultAsync(u => u.Username.ToLower() == normalized || u.Email.ToLower() == normalized, cancellationToken);
+            .Where(u => u.IsActive && (u.Username.ToLower() == normalized || u.Email.ToLower() == normalized))
+            .OrderBy(u => u.MustChangePassword)
+            .ThenBy(u => u.CreatedAt)
+            .FirstOrDefaultAsync(cancellationToken);
+    }
+
+    public async Task<IReadOnlyList<User>> FindCandidatesByUsernameOrEmailGlobalAsync(string identifier, int maxCount = 5, CancellationToken cancellationToken = default)
+    {
+        var normalized = identifier.Trim().ToLower();
+        return await _context.Users
+            .Include(u => u.Role)
+            .IgnoreQueryFilters()
+            .Where(u => u.IsActive && (u.Username.ToLower() == normalized || u.Email.ToLower() == normalized))
+            .OrderBy(u => u.MustChangePassword)
+            .ThenBy(u => u.CreatedAt)
+            .Take(Math.Clamp(maxCount, 1, 20))
+            .ToListAsync(cancellationToken);
     }
 
     public async Task<IReadOnlyList<User>> GetByTenantAsync(Guid tenantId, CancellationToken cancellationToken = default)

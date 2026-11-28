@@ -45,6 +45,7 @@ public sealed class ClaimDeviceCommandHandler
     private readonly IUnitOfWork _unitOfWork;
     private readonly IMqttSessionRevoker? _sessionRevoker;
     private readonly IUnlinkedDeviceRegistry? _unlinkedDeviceRegistry;
+    private readonly ITcpCommandGateway? _tcpCommandGateway;
 
     public ClaimDeviceCommandHandler(
         IDeviceRepository deviceRepository,
@@ -55,7 +56,8 @@ public sealed class ClaimDeviceCommandHandler
         ITenantContext tenantContext,
         IUnitOfWork unitOfWork,
         IMqttSessionRevoker? sessionRevoker = null,
-        IUnlinkedDeviceRegistry? unlinkedDeviceRegistry = null)
+        IUnlinkedDeviceRegistry? unlinkedDeviceRegistry = null,
+        ITcpCommandGateway? tcpCommandGateway = null)
     {
         _deviceRepository = deviceRepository;
         _customerRepository = customerRepository;
@@ -66,6 +68,7 @@ public sealed class ClaimDeviceCommandHandler
         _unitOfWork = unitOfWork;
         _sessionRevoker = sessionRevoker;
         _unlinkedDeviceRegistry = unlinkedDeviceRegistry;
+        _tcpCommandGateway = tcpCommandGateway;
     }
 
     public async Task<Result<DeviceProvisioningResultDto>> Handle(
@@ -87,23 +90,51 @@ public sealed class ClaimDeviceCommandHandler
         }
 
         var existing = await _deviceRepository.GetByChipIdAsync(request.TenantId, chipId, cancellationToken);
+        if (existing is null)
+        {
+            using (_tenantContext.BeginSystemOperation())
+            {
+                var globalExisting = await _deviceRepository.GetByChipIdGlobalAsync(chipId, cancellationToken);
+                if (globalExisting is not null)
+                {
+                    if (globalExisting.TenantId != request.TenantId)
+                    {
+                        return Result<DeviceProvisioningResultDto>.Failure(
+                            new Error("Device.ChipIdTaken", $"ChipId '{chipId}' ya está registrado en la plataforma."));
+                    }
+
+                    var rootCustomerId = await _customerRepository.GetRootCustomerIdAsync(request.TenantId, cancellationToken);
+                    bool isUnassignedAtTenantRoot = rootCustomerId.HasValue && globalExisting.CustomerId == rootCustomerId.Value;
+                    bool isWithinCallerSubtree = _tenantContext.CustomerSubtreeIds is null ||
+                                                 (globalExisting.CustomerId.HasValue && _tenantContext.CustomerSubtreeIds.Contains(globalExisting.CustomerId.Value));
+                    if (!isUnassignedAtTenantRoot && !isWithinCallerSubtree)
+                    {
+                        return Result<DeviceProvisioningResultDto>.Failure(
+                            new Error("Device.ChipIdTaken", $"ChipId '{chipId}' ya está asignado a otro cliente de la organización."));
+                    }
+
+                    existing = globalExisting;
+                }
+            }
+        }
+
         if (existing is not null)
         {
-            var serverAttrs = await _attributeRepository.GetByDeviceAndScopeAsync(
-                existing.Id, AttributeScope.Server, cancellationToken);
-            var clientAttrs = await _attributeRepository.GetByDeviceAndScopeAsync(
-                existing.Id, AttributeScope.Client, cancellationToken);
+            IReadOnlyList<DeviceAttribute> serverAttrs;
+            using (_tenantContext.BeginSystemOperation())
+            {
+                serverAttrs = await _attributeRepository.GetByDeviceAndScopeAsync(
+                    existing.Id, AttributeScope.Server, cancellationToken);
+            }
 
-            string? storedBindToken = serverAttrs.FirstOrDefault(a => string.Equals(a.Key, "bind_token", StringComparison.OrdinalIgnoreCase))?.Value
-                ?? clientAttrs.FirstOrDefault(a => string.Equals(a.Key, "bind_token", StringComparison.OrdinalIgnoreCase))?.Value;
-            string? storedDeviceKey = serverAttrs.FirstOrDefault(a => string.Equals(a.Key, "device_key", StringComparison.OrdinalIgnoreCase))?.Value
-                ?? clientAttrs.FirstOrDefault(a => string.Equals(a.Key, "device_key", StringComparison.OrdinalIgnoreCase))?.Value;
+            string? storedBindToken = serverAttrs.FirstOrDefault(a => string.Equals(a.Key, "bind_token", StringComparison.OrdinalIgnoreCase))?.Value;
+            string? storedDeviceKey = serverAttrs.FirstOrDefault(a => string.Equals(a.Key, "device_key", StringComparison.OrdinalIgnoreCase))?.Value;
 
             bool hasConfiguredSecret = !string.IsNullOrWhiteSpace(storedBindToken) || !string.IsNullOrWhiteSpace(storedDeviceKey);
             if (!hasConfiguredSecret)
             {
                 return Result<DeviceProvisioningResultDto>.Failure(
-                    new Error("Device.NotClaimable", "El dispositivo existente no tiene bind_token ni device_key configurado para reclamación."));
+                    new Error("Device.NotClaimable", "El dispositivo existente no tiene bind_token ni device_key de servidor configurado para reclamación."));
             }
 
             bool matchesBind = ConstantTimeEquals(claimSecret, storedBindToken);
@@ -137,22 +168,27 @@ public sealed class ClaimDeviceCommandHandler
                 : Guid.NewGuid().ToString("D");
             string effectiveBindToken = !string.IsNullOrWhiteSpace(storedBindToken)
                 ? storedBindToken!
-                : claimSecret;
+                : $"bt_{Guid.NewGuid():N}"[..19];
 
-            _deviceRepository.Update(existing);
-            await _attributeRepository.UpsertAsync(
-                existing.TenantId, existing.Id, AttributeScope.Server, "device_key", effectiveDeviceKey, cancellationToken);
-            await _attributeRepository.UpsertAsync(
-                existing.TenantId, existing.Id, AttributeScope.Server, "bind_token", effectiveBindToken, cancellationToken);
-            await _attributeRepository.UpsertAsync(
-                existing.TenantId, existing.Id, AttributeScope.Server, "pairing_mode", "claim", cancellationToken);
-            await _unitOfWork.SaveChangesAsync(cancellationToken);
+            using (_tenantContext.BeginSystemOperation())
+            {
+                _deviceRepository.Update(existing);
+                await _attributeRepository.UpsertAsync(
+                    existing.TenantId, existing.Id, AttributeScope.Server, "device_key", effectiveDeviceKey, cancellationToken);
+                await _attributeRepository.UpsertAsync(
+                    existing.TenantId, existing.Id, AttributeScope.Server, "bind_token", effectiveBindToken, cancellationToken);
+                await _attributeRepository.UpsertAsync(
+                    existing.TenantId, existing.Id, AttributeScope.Server, "pairing_mode", "claim", cancellationToken);
+                await _unitOfWork.SaveChangesAsync(cancellationToken);
+            }
 
             if (_sessionRevoker is not null)
             {
                 await _sessionRevoker.RevokeSessionAsync(
                     existing.ChipId, "la ApiKey MQTT se rotó al reclamar el dispositivo", cancellationToken);
             }
+
+            _tcpCommandGateway?.DisconnectSession(existing.ChipId);
 
             var creds = DeviceCredentialsMapper.ToDto(existing, _connectionInfo, plainKey);
             var bundles = DeviceProvisioningBundleBuilder.Build(creds, effectiveDeviceKey, effectiveBindToken);

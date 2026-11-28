@@ -1,7 +1,6 @@
 # ==============================================================================
-# Multi-stage Dockerfile for IoT SaaS API (.NET 8 Web API)
+# Multi-stage Dockerfile for IoT SaaS API (.NET Web API)
 # Standalone container build (context: .)
-# Reference pattern: C:\Users\Jorge\Desktop\Ecf\Ecf.api\Dockerfile
 # ==============================================================================
 
 # ------------------------------------------------------------------------------
@@ -71,6 +70,6 @@ EXPOSE 5000
 USER appuser
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD wget --no-verbose --tries=1 --spider http://localhost:5000/health || exit 1
+    CMD wget --no-verbose --tries=1 --spider http://localhost:5000/health || exit 1
 
 ENTRYPOINT ["dotnet", "IoT.Api.dll"]

@@ -65,17 +65,31 @@ public sealed class HttpIngestionController : ControllerBase
         string topicOrRoute = string.IsNullOrWhiteSpace(topic) ? "telemetry" : topic;
         string rawPayload = payload.GetRawText();
 
-        var authFailure = await ValidateHttpDeviceCredentialsAsync(topicOrRoute, payload, cancellationToken);
+        bool requireKey = _configuration.GetValue<bool>("HttpIngestion:RequireDeviceKey", false);
+        string? providedKey = ExtractProvidedDeviceKey();
+
+        var authFailure = await ValidateHttpDeviceCredentialsAsync(topicOrRoute, payload, requireKey, providedKey, cancellationToken);
         if (authFailure is not null)
         {
             return authFailure;
         }
 
-        var command = new IngestTelemetryCommand(topicOrRoute, rawPayload, Source: "http");
+        var command = new IngestTelemetryCommand(
+            topicOrRoute,
+            rawPayload,
+            Source: "http",
+            EnforceHttpDeviceAuth: _apiKeyService is not null,
+            RequireHttpDeviceKey: requireKey,
+            ProvidedDeviceKey: providedKey);
         var result = await _mediator.Send(command, cancellationToken);
 
         if (result.IsFailure)
         {
+            if (string.Equals(result.Error.Code, "Ingestion.UnauthorizedDeviceKey", StringComparison.Ordinal))
+            {
+                return Unauthorized(new { error = result.Error.Message });
+            }
+
             _logger.LogWarning("HTTP telemetry ingestion failed for route '{Route}': {Error}", topicOrRoute, result.Error.Message);
             return BadRequest(new { error = result.Error.Message, code = result.Error.Code });
         }
@@ -96,17 +110,31 @@ public sealed class HttpIngestionController : ControllerBase
         string topicOrRoute = !string.IsNullOrWhiteSpace(route) ? route : $"webhook/{source}";
         string rawPayload = payload.GetRawText();
 
-        var authFailure = await ValidateHttpDeviceCredentialsAsync(topicOrRoute, payload, cancellationToken);
+        bool requireKey = _configuration.GetValue<bool>("HttpIngestion:RequireDeviceKey", false);
+        string? providedKey = ExtractProvidedDeviceKey();
+
+        var authFailure = await ValidateHttpDeviceCredentialsAsync(topicOrRoute, payload, requireKey, providedKey, cancellationToken);
         if (authFailure is not null)
         {
             return authFailure;
         }
 
-        var command = new IngestTelemetryCommand(topicOrRoute, rawPayload, Source: $"webhook:{source}");
+        var command = new IngestTelemetryCommand(
+            topicOrRoute,
+            rawPayload,
+            Source: $"webhook:{source}",
+            EnforceHttpDeviceAuth: _apiKeyService is not null,
+            RequireHttpDeviceKey: requireKey,
+            ProvidedDeviceKey: providedKey);
         var result = await _mediator.Send(command, cancellationToken);
 
         if (result.IsFailure)
         {
+            if (string.Equals(result.Error.Code, "Ingestion.UnauthorizedDeviceKey", StringComparison.Ordinal))
+            {
+                return Unauthorized(new { error = result.Error.Message });
+            }
+
             _logger.LogWarning("Webhook telemetry ingestion failed for source '{Source}': {Error}", source, result.Error.Message);
             return BadRequest(new { error = result.Error.Message, code = result.Error.Code });
         }
@@ -114,17 +142,8 @@ public sealed class HttpIngestionController : ControllerBase
         return Ok(new { status = "Accepted", source, route = topicOrRoute });
     }
 
-    private async Task<IActionResult?> ValidateHttpDeviceCredentialsAsync(
-        string topicOrRoute,
-        JsonElement payload,
-        CancellationToken cancellationToken)
+    private string? ExtractProvidedDeviceKey()
     {
-        if (_apiKeyService is null)
-        {
-            return null;
-        }
-
-        bool requireKey = _configuration.GetValue<bool>("HttpIngestion:RequireDeviceKey", false);
         string? providedKey = Request.Headers["X-Device-Key"].FirstOrDefault();
         if (string.IsNullOrWhiteSpace(providedKey) && Request.Headers.TryGetValue("Authorization", out var authHeader))
         {
@@ -133,6 +152,25 @@ public sealed class HttpIngestionController : ControllerBase
             {
                 providedKey = authStr.Substring(7).Trim();
             }
+        }
+        return string.IsNullOrWhiteSpace(providedKey) ? null : providedKey.Trim();
+    }
+
+    private async Task<IActionResult?> ValidateHttpDeviceCredentialsAsync(
+        string topicOrRoute,
+        JsonElement payload,
+        bool requireKey,
+        string? providedKey,
+        CancellationToken cancellationToken)
+    {
+        if (_apiKeyService is null)
+        {
+            return null;
+        }
+
+        if (requireKey && string.IsNullOrWhiteSpace(providedKey))
+        {
+            return Unauthorized(new { error = "Device API key is required." });
         }
 
         string? chipId = ExtractCanonicalChipId(topicOrRoute, payload);
@@ -238,20 +276,13 @@ public sealed class HttpIngestionController : ControllerBase
             return NotFound();
         }
 
-        // Si el dispositivo tiene ApiKey configurada, o la política global exige DeviceKey, validamos la credencial
-        bool requireKey = _configuration.GetValue<bool>("HttpIngestion:RequireDeviceKey", false) || device.HasMqttApiKey;
+        // PollCommands y GetDeviceAttributes exigen credencial por dispositivo salvo que
+        // HttpIngestion:AllowUnkeyedDeviceReads=true esté explícitamente habilitado.
+        bool allowUnkeyedReads = _configuration.GetValue<bool>("HttpIngestion:AllowUnkeyedDeviceReads", false);
+        bool requireKey = _configuration.GetValue<bool>("HttpIngestion:RequireDeviceKey", false) || device.HasMqttApiKey || !allowUnkeyedReads;
         if (requireKey && _apiKeyService != null)
         {
-            string? providedKey = Request.Headers["X-Device-Key"].FirstOrDefault();
-            if (string.IsNullOrWhiteSpace(providedKey) && Request.Headers.TryGetValue("Authorization", out var authHeader))
-            {
-                var authStr = authHeader.ToString();
-                if (authStr.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
-                {
-                    providedKey = authStr.Substring(7).Trim();
-                }
-            }
-
+            string? providedKey = ExtractProvidedDeviceKey();
             if (string.IsNullOrWhiteSpace(providedKey) || string.IsNullOrEmpty(device.MqttApiKeyHash) || !_apiKeyService.Verify(providedKey, device.MqttApiKeyHash))
             {
                 _logger.LogWarning("poll-commands no autorizado para '{ChipId}': ApiKey inválida o ausente.", chipId);
@@ -296,19 +327,11 @@ public sealed class HttpIngestionController : ControllerBase
             return NotFound();
         }
 
-        bool requireKey = _configuration.GetValue<bool>("HttpIngestion:RequireDeviceKey", false) || device.HasMqttApiKey;
+        bool allowUnkeyedReads = _configuration.GetValue<bool>("HttpIngestion:AllowUnkeyedDeviceReads", false);
+        bool requireKey = _configuration.GetValue<bool>("HttpIngestion:RequireDeviceKey", false) || device.HasMqttApiKey || !allowUnkeyedReads;
         if (requireKey && _apiKeyService != null)
         {
-            string? providedKey = Request.Headers["X-Device-Key"].FirstOrDefault();
-            if (string.IsNullOrWhiteSpace(providedKey) && Request.Headers.TryGetValue("Authorization", out var authHeader))
-            {
-                var authStr = authHeader.ToString();
-                if (authStr.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
-                {
-                    providedKey = authStr.Substring(7).Trim();
-                }
-            }
-
+            string? providedKey = ExtractProvidedDeviceKey();
             if (string.IsNullOrWhiteSpace(providedKey) || string.IsNullOrEmpty(device.MqttApiKeyHash) || !_apiKeyService.Verify(providedKey, device.MqttApiKeyHash))
             {
                 _logger.LogWarning("Consulta de atributos HTTP no autorizada para '{ChipId}': ApiKey inválida o ausente.", chipId);

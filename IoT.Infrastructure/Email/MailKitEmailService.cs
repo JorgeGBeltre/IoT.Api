@@ -41,9 +41,15 @@ public sealed class MailKitEmailService : IEmailService
         CancellationToken cancellationToken = default)
     {
         var subject = "Tus credenciales de acceso — Plataforma IoT Nexus";
-        var company = string.IsNullOrWhiteSpace(companyName) ? "IoT Enterprise Solutions" : companyName;
-        var name = string.IsNullOrWhiteSpace(fullName) ? username : fullName;
-        var effectiveUrl = string.IsNullOrWhiteSpace(loginUrl) ? _settings.ClientAppUrl : loginUrl;
+        var safeCompany = System.Net.WebUtility.HtmlEncode(string.IsNullOrWhiteSpace(companyName) ? "IoT Enterprise Solutions" : companyName);
+        var safeName = System.Net.WebUtility.HtmlEncode(string.IsNullOrWhiteSpace(fullName) ? username : fullName);
+        var safeUsername = System.Net.WebUtility.HtmlEncode(username);
+        var safeTempPassword = System.Net.WebUtility.HtmlEncode(tempPassword);
+        var rawUrl = string.IsNullOrWhiteSpace(loginUrl) ? _settings.ClientAppUrl : loginUrl;
+        var safeUrl = Uri.TryCreate(rawUrl, UriKind.Absolute, out var parsedUri) &&
+                      (parsedUri.Scheme == Uri.UriSchemeHttp || parsedUri.Scheme == Uri.UriSchemeHttps)
+            ? System.Net.WebUtility.HtmlEncode(parsedUri.AbsoluteUri)
+            : "#";
 
         var bodyHtml = $@"<!DOCTYPE html>
 <html lang=""es"">
@@ -68,21 +74,21 @@ public sealed class MailKitEmailService : IEmailService
       <h1 class=""title"">IoT Nexus Platform — Acceso Corporativo</h1>
     </div>
     <div class=""content"">
-      <p style=""font-size:15px; line-height:22px; margin-top:0;"">Hola <strong>{name}</strong>,</p>
+      <p style=""font-size:15px; line-height:22px; margin-top:0;"">Hola <strong>{safeName}</strong>,</p>
       <p style=""font-size:14px; line-height:22px; color:#CBD5E1;"">
-        Has sido dado de alta en la plataforma de telemetría y rastreo IoT de <strong>{company}</strong>. A continuación se presentan tus credenciales de acceso inicial:
+        Has sido dado de alta en la plataforma de telemetría y rastreo IoT de <strong>{safeCompany}</strong>. A continuación se presentan tus credenciales de acceso inicial:
       </p>
       <div class=""box"">
         <div class=""field"">Usuario / Identificador:</div>
-        <div class=""val"">{username}</div>
+        <div class=""val"">{safeUsername}</div>
         <div class=""field"">Contraseña Temporal:</div>
-        <div class=""val"" style=""color:#34D399; font-size:18px;"">{tempPassword}</div>
+        <div class=""val"" style=""color:#34D399; font-size:18px;"">{safeTempPassword}</div>
       </div>
       <p style=""font-size:13px; color:#F59E0B; margin:16px 0;"">
         ⚠️ Por políticas de seguridad, el sistema te solicitará cambiar esta contraseña en tu primer inicio de sesión.
       </p>
       <div style=""text-align:center;"">
-        <a href=""{effectiveUrl}"" class=""btn"">Iniciar Sesión en el Portal</a>
+        <a href=""{safeUrl}"" class=""btn"">Iniciar Sesión en el Portal</a>
       </div>
     </div>
     <div class=""footer"">
@@ -154,6 +160,9 @@ public sealed class MailKitEmailService : IEmailService
         var subject = "Contraseña Modificada Exitosamente — IoT Nexus";
         var esCulture = new CultureInfo("es-DO");
         var nowText = DateTime.UtcNow.ToString("dd MMM yyyy, hh:mm tt UTC", esCulture);
+        var safeUsername = System.Net.WebUtility.HtmlEncode(username);
+        var safeIp = System.Net.WebUtility.HtmlEncode(ipAddress ?? "Registrada en auditoría");
+        var safeDevice = System.Net.WebUtility.HtmlEncode(deviceInfo ?? "Navegador Web");
 
         var bodyHtml = $@"<!DOCTYPE html>
 <html lang=""es"">
@@ -170,11 +179,11 @@ public sealed class MailKitEmailService : IEmailService
     <div class=""badge"">✓ Contraseña Actualizada</div>
     <h2 style=""margin:0 0 12px; color:#F8FAFC; font-size:18px;"">Tu contraseña ha sido cambiada</h2>
     <p style=""font-size:14px; color:#94A3B8; line-height:22px;"">
-      Estimado/a <strong>{username}</strong>, confirmamos que la contraseña de tu cuenta fue actualizada exitosamente el <strong>{nowText}</strong>.
+      Estimado/a <strong>{safeUsername}</strong>, confirmamos que la contraseña de tu cuenta fue actualizada exitosamente el <strong>{nowText}</strong>.
     </p>
     <div style=""background:#080C16; border:1px solid #1E293B; border-radius:8px; padding:14px; font-size:13px; color:#CBD5E1; margin:16px 0;"">
-      <div><strong>Dirección IP:</strong> {ipAddress ?? "Registrada en auditoría"}</div>
-      <div><strong>Dispositivo:</strong> {deviceInfo ?? "Navegador Web"}</div>
+      <div><strong>Dirección IP:</strong> {safeIp}</div>
+      <div><strong>Dispositivo:</strong> {safeDevice}</div>
     </div>
     <p style=""font-size:12px; color:#EF4444; margin:0;"">
       Si no fuiste tú quien realizó esta modificación, contacta de inmediato al administrador de tu empresa.

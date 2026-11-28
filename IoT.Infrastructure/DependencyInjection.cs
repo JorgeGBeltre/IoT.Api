@@ -153,11 +153,35 @@ public static class DependencyInjection
         services.AddScoped<IoT.Application.Protocols.ITenantConverterResolver, Protocols.TenantConverterResolver>();
         services.AddSingleton<IoT.Protocols.Routing.ITopicRoutingService, IoT.Protocols.Routing.TopicRoutingService>();
 
-        // HTTP Device Transport (E3-04). Timeout acotado y redirecciones deshabilitadas (anti-SSRF por 302).
-        services.AddHttpClient("IoT.HttpDeviceTransport", c => c.Timeout = TimeSpan.FromSeconds(15))
+        // HTTP Device Transport (E3-04). Timeout acotado, redirecciones deshabilitadas y DNS-pinning anti-SSRF.
+        services.AddHttpClient("IoT.HttpDeviceTransport", c => c.Timeout = TimeSpan.FromSeconds(10))
             .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
             {
-                AllowAutoRedirect = false
+                AllowAutoRedirect = false,
+                ConnectCallback = async (ctx, ct) =>
+                {
+                    var addresses = await System.Net.Dns.GetHostAddressesAsync(ctx.DnsEndPoint.Host, ct);
+                    var allowedIp = addresses.FirstOrDefault(ip => Services.LanZeroconfConnectorService.IsAllowedLanIpAddress(ip, configuration));
+                    if (allowedIp is null)
+                    {
+                        throw new HttpRequestException($"Blocked LAN connector connection to disallowed IP for host '{ctx.DnsEndPoint.Host}'.");
+                    }
+
+                    var socket = new System.Net.Sockets.Socket(allowedIp.AddressFamily, System.Net.Sockets.SocketType.Stream, System.Net.Sockets.ProtocolType.Tcp)
+                    {
+                        NoDelay = true
+                    };
+                    try
+                    {
+                        await socket.ConnectAsync(new System.Net.IPEndPoint(allowedIp, ctx.DnsEndPoint.Port), ct);
+                        return new System.Net.Sockets.NetworkStream(socket, ownsSocket: true);
+                    }
+                    catch
+                    {
+                        socket.Dispose();
+                        throw;
+                    }
+                }
             });
 
         bool allowPrivateWebhooks = configuration.GetValue<bool>("Webhook:AllowPrivateNetworks", false);

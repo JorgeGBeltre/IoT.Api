@@ -32,18 +32,29 @@ public class Gt06TcpHandler : ITcpProtocolHandler
     public bool TryReadFrame(List<byte> buffer, string? boundImei, out TcpFrameOutcome? outcome)
     {
         outcome = null;
-        if (buffer.Count < 10) return false;
-
-        byte[] raw = buffer.ToArray();
-        if (!R12LFFrame.TryParse(raw, out var frame, out int consumedBytes) || frame == null)
+        R12LFFrame? frame = null;
+        while (buffer.Count >= 10)
         {
-            if (consumedBytes > 0 && consumedBytes <= buffer.Count)
-                buffer.RemoveRange(0, consumedBytes);
-            return false;
+            var span = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(buffer);
+            if (R12LFFrame.TryParse(span, out var parsed, out int consumedBytes) && parsed != null)
+            {
+                buffer.RemoveRange(0, Math.Min(consumedBytes, buffer.Count));
+                frame = parsed;
+                break;
+            }
+
+            if (consumedBytes <= 0)
+            {
+                return false;
+            }
+
+            buffer.RemoveRange(0, Math.Min(consumedBytes, buffer.Count));
         }
 
-        // En éxito, consumedBytes = ruido inicial + la trama completa (contrato probado).
-        buffer.RemoveRange(0, Math.Min(consumedBytes, buffer.Count));
+        if (frame == null)
+        {
+            return false;
+        }
 
         // El ACK echa de vuelta el número ORIGINAL recibido (es el que el equipo correlaciona);
         // el enrutado interno usa el número canónico de la familia.

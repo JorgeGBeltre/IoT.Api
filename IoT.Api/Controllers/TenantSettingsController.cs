@@ -32,6 +32,7 @@ public sealed class TenantSettingsController : ControllerBase
         string WebhookUrl);
 
     [HttpGet]
+    [Authorize(Policy = AuthorizationPolicies.TenantAdmin)]
     [ProducesResponseType(StatusCodes.Status200OK)]
     public async Task<IActionResult> Get(CancellationToken ct)
     {

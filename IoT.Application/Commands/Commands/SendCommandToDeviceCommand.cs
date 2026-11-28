@@ -123,8 +123,10 @@ public sealed class SendCommandToDeviceCommandHandler : IRequestHandler<SendComm
         var command = commandResult.Value;
         await _commandRepository.AddAsync(command, cancellationToken);
 
-        // 5. Check if device is connected via TCP binary gateway (ADR-007)
-        if (_tcpCommandGateway != null && _tcpCommandGateway.IsConnected(device.ChipId))
+        // 5. Check if device is connected via TCP binary gateway (ADR-007).
+        // Devices authenticated via per-device MQTT ApiKey must NEVER dispatch downlink commands over
+        // unauthenticated IMEI-only TCP sockets (prevents cross-protocol ChipId command hijack).
+        if (!device.HasMqttApiKey && _tcpCommandGateway != null && _tcpCommandGateway.IsConnected(device.ChipId))
         {
             try
             {
@@ -134,7 +136,7 @@ public sealed class SendCommandToDeviceCommandHandler : IRequestHandler<SendComm
                     command.MarkAsSent();
                     Common.Observability.IoTMetrics.CommandsDispatchedCounter.Add(1,
                         new KeyValuePair<string, object?>("transport", "tcp"),
-                        new KeyValuePair<string, object?>("command", request.CommandName));
+                        new KeyValuePair<string, object?>("command", NormalizeCommandForMetrics(request.CommandName)));
 
                     await _unitOfWork.SaveChangesAsync(cancellationToken);
                     return Result<Guid>.Success(command.Id);
@@ -227,7 +229,7 @@ public sealed class SendCommandToDeviceCommandHandler : IRequestHandler<SendComm
             command.MarkAsSent();
             Common.Observability.IoTMetrics.CommandsDispatchedCounter.Add(1,
                 new KeyValuePair<string, object?>("transport", "mqtt"),
-                new KeyValuePair<string, object?>("command", request.CommandName));
+                new KeyValuePair<string, object?>("command", NormalizeCommandForMetrics(request.CommandName)));
 
             _logger.LogInformation("Dispatched command {CommandName} ({CommandId}, seq={Sequence}) to MQTT topic {Topic} (expiry: {Expiry}s)",
                 request.CommandName, command.Id, sequence, topic, expirySeconds);
@@ -240,6 +242,18 @@ public sealed class SendCommandToDeviceCommandHandler : IRequestHandler<SendComm
 
         await _unitOfWork.SaveChangesAsync(cancellationToken);
         return Result<Guid>.Success(command.Id);
+    }
+
+    private static string NormalizeCommandForMetrics(string? commandName)
+    {
+        if (string.IsNullOrWhiteSpace(commandName)) return "unknown";
+        var normalized = commandName.Trim().ToUpperInvariant();
+        return normalized switch
+        {
+            "SET_POWER" or "SET_RELAY_STATE" or "SET_POWER_ALL" or "SWITCH" or "TOGGLE" or "PULSE" => normalized,
+            "REBOOT" or "FACTORY_RESET" or "STATUS" or "SET_WIFI" or "SET_TIMERS" or "IMMOBILIZE" => normalized,
+            _ => "CUSTOM"
+        };
     }
 
     private static string BuildStructuredSwitchEnvelope(

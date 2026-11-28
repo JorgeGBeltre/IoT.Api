@@ -75,4 +75,25 @@ public class ArchitectureTests
 
         result.IsSuccessful.Should().BeTrue();
     }
+
+    [Fact]
+    public void Application_ShouldNotDependOnEntityFrameworkOrNpgsql()
+    {
+        var assembly = typeof(IoT.Application.DependencyInjection).Assembly;
+
+        var externalPersistence = new[]
+        {
+            "Microsoft.EntityFrameworkCore",
+            "Npgsql",
+            "MQTTnet",
+            "StackExchange.Redis"
+        };
+
+        var result = Types.InAssembly(assembly)
+            .ShouldNot()
+            .HaveDependencyOnAny(externalPersistence)
+            .GetResult();
+
+        result.IsSuccessful.Should().BeTrue();
+    }
 }

@@ -90,7 +90,8 @@ public sealed class CommandsController : ControllerBase
             Status: request.Status,
             ResultPayload: request.ResultPayload,
             ErrorMessage: request.ErrorMessage,
-            TenantId: _tenantContext.TenantId);
+            TenantId: _tenantContext.TenantId,
+            ExpectedDeviceId: deviceId);
 
         var result = await _mediator.Send(ackCommand, cancellationToken);
         if (result.IsFailure)

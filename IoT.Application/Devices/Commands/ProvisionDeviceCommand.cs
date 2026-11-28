@@ -48,6 +48,7 @@ public sealed class ProvisionDeviceCommandHandler
     private readonly IDeviceAttributeRepository? _attributeRepository;
     private readonly ISharedAttributePushDispatcher? _pushDispatcher;
     private readonly IUnlinkedDeviceRegistry? _unlinkedDeviceRegistry;
+    private readonly ITcpCommandGateway? _tcpCommandGateway;
 
     public ProvisionDeviceCommandHandler(
         IDeviceRepository deviceRepository,
@@ -59,7 +60,8 @@ public sealed class ProvisionDeviceCommandHandler
         IMqttSessionRevoker? sessionRevoker = null,
         IDeviceAttributeRepository? attributeRepository = null,
         ISharedAttributePushDispatcher? pushDispatcher = null,
-        IUnlinkedDeviceRegistry? unlinkedDeviceRegistry = null)
+        IUnlinkedDeviceRegistry? unlinkedDeviceRegistry = null,
+        ITcpCommandGateway? tcpCommandGateway = null)
     {
         _deviceRepository = deviceRepository;
         _customerRepository = customerRepository;
@@ -71,6 +73,7 @@ public sealed class ProvisionDeviceCommandHandler
         _attributeRepository = attributeRepository;
         _pushDispatcher = pushDispatcher;
         _unlinkedDeviceRegistry = unlinkedDeviceRegistry;
+        _tcpCommandGateway = tcpCommandGateway;
     }
 
     public async Task<Result<DeviceProvisioningResultDto>> Handle(ProvisionDeviceCommand request, CancellationToken cancellationToken)
@@ -138,6 +141,8 @@ public sealed class ProvisionDeviceCommandHandler
                 await _sessionRevoker.RevokeSessionAsync(
                     existing.ChipId, "la ApiKey MQTT del dispositivo se rotó al re-emparejar", cancellationToken);
             }
+
+            _tcpCommandGateway?.DisconnectSession(existing.ChipId);
 
             await PushSharedAttributesBestEffortAsync(existing, request.DeviceParameters, cancellationToken);
 

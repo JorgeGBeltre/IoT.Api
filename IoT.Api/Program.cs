@@ -326,12 +326,13 @@ app.UseRateLimiter();
 // Observabilidad (Item 19): Exponer métricas Prometheus (/metrics) y capturar System.Diagnostics.Metrics (IoTMetrics)
 Prometheus.MeterAdapter.StartListening();
 app.UseHttpMetrics();
-app.MapMetrics("/metrics").AllowAnonymous();
 
 // E0-03: Middlewares order: Authentication -> Authorization -> TenantResolution
 app.UseAuthentication();
 app.UseAuthorization();
 app.UseMiddleware<TenantResolutionMiddleware>();
+
+app.MapMetrics("/metrics").RequireAuthorization(IoT.Api.Common.AuthorizationPolicies.TenantAdmin);
 
 app.MapControllers();
 app.MapHub<FleetHub>("/hubs/fleet");
@@ -398,7 +399,7 @@ using (var scope = app.Services.CreateScope())
     // de runtime el estado del rol real con el que la app se conectará.
     await IoT.Infrastructure.Persistence.RlsStartupGuard.EnsureIsolationEnforcedAsync(
         runtimeConn,
-        app.Environment.IsProduction(),
+        !app.Environment.IsDevelopment() && !app.Environment.IsEnvironment("Testing"),
         config.GetValue<bool>("Platform:Rls:Enforce", false),
         sp.GetRequiredService<ILoggerFactory>().CreateLogger("IoT.Infrastructure.Persistence.RlsStartupGuard"));
 }

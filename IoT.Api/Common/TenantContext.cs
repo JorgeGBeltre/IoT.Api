@@ -47,6 +47,29 @@ public sealed class TenantResolutionMiddleware
         // 1. Authenticated user: resolve tenant strictly from the cryptographically verified JWT claim
         if (context.User.Identity?.IsAuthenticated == true)
         {
+            if (string.Equals(context.User.FindFirst("must_change_password")?.Value, "true", StringComparison.OrdinalIgnoreCase))
+            {
+                var reqPath = context.Request.Path.Value ?? string.Empty;
+                bool allowedForTempPassword =
+                    reqPath.Equals("/api/v1/auth/change-password", StringComparison.OrdinalIgnoreCase) ||
+                    reqPath.Equals("/api/v1/auth/change-temporary-password", StringComparison.OrdinalIgnoreCase) ||
+                    reqPath.Equals("/api/v1/auth/me", StringComparison.OrdinalIgnoreCase) ||
+                    reqPath.Equals("/api/v1/auth/logout", StringComparison.OrdinalIgnoreCase);
+
+                if (!allowedForTempPassword)
+                {
+                    context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                    context.Response.ContentType = "application/problem+json";
+                    await context.Response.WriteAsJsonAsync(new ProblemDetails
+                    {
+                        Title = "Cambio de Contraseña Requerido",
+                        Detail = "Debe actualizar su contraseña temporal antes de acceder a los recursos de la plataforma.",
+                        Status = StatusCodes.Status403Forbidden
+                    });
+                    return;
+                }
+            }
+
             var claim = context.User.FindFirst("tenant_id");
             if (claim != null && Guid.TryParse(claim.Value, out var tenantIdFromClaim) && tenantIdFromClaim != Guid.Empty)
             {

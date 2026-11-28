@@ -200,9 +200,8 @@ public sealed class FirmwareOtaService : IFirmwareOtaService
                 string? validationError = OtaChunker.ValidateImage(header.AsSpan(0, headerFilled), totalBytes);
                 if (validationError != null)
                 {
-                    _logger.LogWarning("Validación de imagen OTA arrojó advertencia: {Warning}", validationError);
-                    if (totalBytes < OtaChunker.MinimumFirmwareBytes)
-                        return Result<FirmwareVersionRecordDto>.Failure(new Error("Firmware.InvalidImage", validationError));
+                    _logger.LogWarning("Validación de imagen OTA rechazada: {Warning}", validationError);
+                    return Result<FirmwareVersionRecordDto>.Failure(new Error("Firmware.InvalidImage", validationError));
                 }
             }
 
@@ -385,6 +384,13 @@ public sealed class FirmwareOtaService : IFirmwareOtaService
         var firmware = await _firmwareRepository.GetByVersionAsync(tenantId, normalizedVersion, cancellationToken);
         if (firmware == null)
             return Result.Failure(new Error("Firmware.NotFound", $"Versión de firmware '{normalizedVersion}' no encontrada."));
+
+        if (!IsModelAndHardwareCompatible(device.Model, null, firmware.TargetModel))
+        {
+            return Result.Failure(new Error(
+                "Firmware.IncompatibleModel",
+                $"La imagen '{normalizedVersion}' (TargetModel='{firmware.TargetModel}') no es compatible con el modelo del dispositivo ('{device.Model}')."));
+        }
 
         // La ruta viene de base de datos: se vuelve a comprobar que sigue dentro del almacén
         // de este tenant antes de abrirla. Una fila escrita antes de esta validación (o por
@@ -662,14 +668,15 @@ public sealed class FirmwareOtaService : IFirmwareOtaService
             string currentNormalized = (current ?? string.Empty).Trim().TrimStart('v', 'V');
 
             var records = await _firmwareRepository.GetRecordsAsync(
-                tenantId, take: 20, cancellationToken: cancellationToken);
+                tenantId, take: 50, cancellationToken: cancellationToken);
 
             targetRecord = records.FirstOrDefault(r =>
-                currentNormalized.Length == 0 ||
-                !string.Equals(
-                    r.FirmwareVersion.Trim().TrimStart('v', 'V'),
-                    currentNormalized,
-                    StringComparison.OrdinalIgnoreCase));
+                IsModelAndHardwareCompatible(rollbackDevice.Model, null, r.TargetModel) &&
+                (currentNormalized.Length == 0 ||
+                 !string.Equals(
+                     r.FirmwareVersion.Trim().TrimStart('v', 'V'),
+                     currentNormalized,
+                     StringComparison.OrdinalIgnoreCase)));
 
             if (targetRecord is null)
             {
@@ -1258,6 +1265,23 @@ public sealed class FirmwareOtaService : IFirmwareOtaService
         return Convert.ToHexString(hasher.GetHashAndReset()).ToLowerInvariant();
     }
 
+    private static async Task<string> ComputeFileHmacSha256Async(string fullPath, string otaHmacKey, int bufferSize, CancellationToken ct)
+    {
+        byte[] fullKeyBytes = System.Text.Encoding.UTF8.GetBytes(otaHmacKey.Trim());
+        byte[] keyBytes = fullKeyBytes.Length <= 64 ? fullKeyBytes : fullKeyBytes[..64];
+        using var hmac = System.Security.Cryptography.IncrementalHash.CreateHMAC(
+            System.Security.Cryptography.HashAlgorithmName.SHA256,
+            keyBytes);
+        await using var fs = new FileStream(
+            fullPath, FileMode.Open, FileAccess.Read, FileShare.Read,
+            bufferSize: bufferSize > 0 ? bufferSize : 81920, useAsync: true);
+        var buffer = new byte[bufferSize > 0 ? bufferSize : 81920];
+        int read;
+        while ((read = await fs.ReadAsync(buffer, ct)) > 0)
+            hmac.AppendData(buffer, 0, read);
+        return Convert.ToHexString(hmac.GetHashAndReset()).ToLowerInvariant();
+    }
+
     private async Task DispatchOtaTransmissionAsync(Guid tenantId, Guid deviceId, Guid firmwareRecordId, CancellationToken ct)
     {
         // Hueco del limitador de concurrencia ANTES de crear el ambito y de tocar la base:
@@ -1361,6 +1385,18 @@ public sealed class FirmwareOtaService : IFirmwareOtaService
 
             int totalParts = OtaChunker.CountChunks(fileLength, chunkSize);
             string sha256 = firmware.Sha256;
+            string? hmacSigHex = null;
+            var attrRepo = scope.ServiceProvider.GetService<IDeviceAttributeRepository>();
+            if (attrRepo is not null)
+            {
+                var serverAttrs = await attrRepo.GetByDeviceAndScopeAsync(device.Id, IoT.Domain.Enums.AttributeScope.Server, ct);
+                string? otaHmacKey = serverAttrs
+                    .FirstOrDefault(a => string.Equals(a.Key, "ota_hmac_key", StringComparison.OrdinalIgnoreCase))?.Value?.Trim();
+                if (!string.IsNullOrWhiteSpace(otaHmacKey))
+                {
+                    hmacSigHex = await ComputeFileHmacSha256Async(fullPath, otaHmacKey, chunkSize, ct);
+                }
+            }
 
             await using var image = new FileStream(
                 fullPath, FileMode.Open, FileAccess.Read, FileShare.Read,
@@ -1421,7 +1457,9 @@ public sealed class FirmwareOtaService : IFirmwareOtaService
                     totalParts: totalParts,
                     chunk: chunkBuffer.AsSpan(0, bytesToSend),
                     sha256Hex: sha256,
-                    timestampUtc: DateTime.UtcNow);
+                    timestampUtc: DateTime.UtcNow,
+                    hmacSigHex: hmacSigHex,
+                    targetModel: firmware.TargetModel);
 
                 // Publicar con QoS 1 a ota/{chipId}, el tópico al que el firmware está suscrito,
                 // CON caducidad: si la sesión del equipo persiste, un trozo que no se entregue

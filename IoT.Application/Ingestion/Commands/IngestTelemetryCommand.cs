@@ -44,7 +44,10 @@ public sealed record IngestTelemetryCommand(
     string? TransportProtocol = null,
     string? TransportDeviceIdentifier = null,
     string? TransportMessageId = null,
-    Guid? CredentialTenantId = null) : IRequest<Result>;
+    Guid? CredentialTenantId = null,
+    bool EnforceHttpDeviceAuth = false,
+    bool RequireHttpDeviceKey = false,
+    string? ProvidedDeviceKey = null) : IRequest<Result>;
 
 public sealed class IngestTelemetryCommandHandler : IRequestHandler<IngestTelemetryCommand, Result>
 {
@@ -65,6 +68,7 @@ public sealed class IngestTelemetryCommandHandler : IRequestHandler<IngestTeleme
     private readonly IOutboundWebhookDispatcher? _webhookDispatcher;
     private readonly Protocols.ITenantConverterResolver? _converterResolver;
     private readonly IProtocolRegistry? _protocolRegistry;
+    private readonly IDeviceApiKeyService? _apiKeyService;
 
     public IngestTelemetryCommandHandler(
         ICompositeProtocolAdapter protocolAdapter,
@@ -83,7 +87,8 @@ public sealed class IngestTelemetryCommandHandler : IRequestHandler<IngestTeleme
         IDeviceAttributeRepository? attributeRepository = null,
         IOutboundWebhookDispatcher? webhookDispatcher = null,
         Protocols.ITenantConverterResolver? converterResolver = null,
-        IProtocolRegistry? protocolRegistry = null)
+        IProtocolRegistry? protocolRegistry = null,
+        IDeviceApiKeyService? apiKeyService = null)
     {
         _protocolAdapter = protocolAdapter;
         _deviceRepository = deviceRepository;
@@ -102,6 +107,7 @@ public sealed class IngestTelemetryCommandHandler : IRequestHandler<IngestTeleme
         _webhookDispatcher = webhookDispatcher;
         _converterResolver = converterResolver;
         _protocolRegistry = protocolRegistry;
+        _apiKeyService = apiKeyService;
     }
 
     public async Task<Result> Handle(IngestTelemetryCommand request, CancellationToken cancellationToken)
@@ -110,7 +116,7 @@ public sealed class IngestTelemetryCommandHandler : IRequestHandler<IngestTeleme
         Common.Observability.IoTMetrics.TelemetryReceivedCounter.Add(
             1,
             new KeyValuePair<string, object?>("topic", NormalizeTopicForMetrics(request.Topic)),
-            new KeyValuePair<string, object?>("source", request.Source));
+            new KeyValuePair<string, object?>("source", NormalizeSourceForMetrics(request.Source)));
 
         try
         {
@@ -175,96 +181,109 @@ public sealed class IngestTelemetryCommandHandler : IRequestHandler<IngestTeleme
             IoT.Protocols.Security.TelemetryRedaction.RedactAttributes(ev.Attributes);
             ev.RawPayload = IoT.Protocols.Security.TelemetryRedaction.RedactPayload(ev.RawPayload);
 
-            // 2. Cryptographic MessageId & Deduplication check (E2-03)
             if (string.IsNullOrWhiteSpace(ev.MessageId) && !string.IsNullOrWhiteSpace(request.TransportMessageId))
             {
                 ev.MessageId = request.TransportMessageId;
             }
 
             string messageId = ev.MessageId ?? ComputeCryptographicMessageId(ev.DeviceIdentifier, ev.RecordedAt, ev.RawPayload);
-            bool isDuplicate = await _stateCache.IsDuplicateMessageAsync(ev.DeviceIdentifier, ev.RecordedAt, messageId, TimeSpan.FromMinutes(30), cancellationToken);
-            if (isDuplicate)
+            bool deduplicatedEarly = false;
+
+            // Fast-path deduplication when neither external HTTP device auth nor bootstrap tenant binding applies
+            if (!request.EnforceHttpDeviceAuth && !request.CredentialTenantId.HasValue)
             {
-                Common.Observability.IoTMetrics.TelemetryDeduplicatedCounter.Add(1);
-                _logger.LogDebug("Duplicate message discarded for device {DeviceIdentifier} with MessageId {MessageId} at {RecordedAt}",
-                    ev.DeviceIdentifier, messageId, ev.RecordedAt);
-                return Result.Success();
+                bool isDuplicateEarly = await _stateCache.IsDuplicateMessageAsync(ev.DeviceIdentifier, ev.RecordedAt, messageId, TimeSpan.FromMinutes(30), cancellationToken);
+                if (isDuplicateEarly)
+                {
+                    Common.Observability.IoTMetrics.TelemetryDeduplicatedCounter.Add(1);
+                    _logger.LogDebug("Duplicate message discarded for device '{DeviceIdentifier}', MsgId: {MessageId}", ev.DeviceIdentifier, messageId);
+                    return Result.Success();
+                }
+                deduplicatedEarly = true;
             }
 
-        // 3. Resolve device.
-        // La resolución global por ChipId y la auditoría de equipos no aprovisionados corren SIN
-        // tenant (el dispositivo aún no está mapeado a ninguno). Se marca operación de sistema
-        // para que, bajo Platform:Rls:Enforce, el interceptor permita esa lectura/escritura
-        // cross-tenant en vez de bloquear la conexión (ADR-003 D6). Se desactiva en cuanto se
-        // fija el tenant del dispositivo, unas líneas más abajo.
-        if (_tenantContext != null)
-        {
-            _tenantContext.IsSystemOperation = true;
-        }
-
-        var device = await _deviceRepository.GetByChipIdGlobalAsync(ev.DeviceIdentifier, cancellationToken);
-        if (device is null)
-        {
-            _logger.LogWarning("Telemetry received from unprovisioned device '{DeviceIdentifier}' on topic '{Topic}'.",
-                ev.DeviceIdentifier, request.Topic);
-
-            // E2-05: Audit unknown device discovery without creating silent fake tenants.
-            // LOW-3: una fila por trama era amplificación de escritura (una conexión sin
-            // identidad de transporte podía llenar la tabla y presionar PostgreSQL). Se
-            // audita como mucho una vez por identificador y por ventana; si no hay throttle
-            // (tests antiguos), se conserva el comportamiento de auditar.
-            bool shouldAudit = _unprovisionedAuditThrottle?.ShouldAudit(ev.DeviceIdentifier) ?? true;
-            if (_auditLogRepository != null && shouldAudit)
+            // 2. Resolve device and enforce transport/HTTP device credentials BEFORE writing deduplication state on untrusted/tenant-bound paths.
+            if (_tenantContext != null)
             {
-                var auditLog = new AuditLog(
-                    id: Guid.NewGuid(),
-                    tenantId: Guid.Empty,
-                    userId: null,
-                    username: "System.Ingestion",
-                    action: "DeviceDiscovered",
-                    details: $"Unprovisioned device '{ev.DeviceIdentifier}' detected on topic '{request.Topic}'. Telemetry rejected.",
-                    ipAddress: null,
-                    userAgent: "IoT.Worker");
-
-                await _auditLogRepository.AddAsync(auditLog, cancellationToken);
-                await _unitOfWork.SaveChangesAsync(cancellationToken);
+                _tenantContext.IsSystemOperation = true;
             }
 
-            return Result.Failure(new Error("Ingestion.DeviceNotProvisioned",
-                $"Device with ChipId '{ev.DeviceIdentifier}' is not provisioned in the system. Telemetry rejected."));
-        }
+            var device = await _deviceRepository.GetByChipIdGlobalAsync(ev.DeviceIdentifier, cancellationToken);
+            if (device is null)
+            {
+                _logger.LogWarning("Telemetry received from unprovisioned device '{DeviceIdentifier}' on topic '{Topic}'.",
+                    ev.DeviceIdentifier, request.Topic);
 
-        // MEDIUM-2: si la trama llegó con una credencial ACOTADA A UN TENANT (credencial de
-        // bootstrap MQTT), el dispositivo resuelto TIENE que ser de ese tenant. Va AQUÍ, antes
-        // de fijar el contexto de tenant unas líneas más abajo: si se comprobara después, se
-        // compararía el tenant de la víctima contra sí mismo y pasaría siempre. No se escribe
-        // NADA (ni auditoría ni SaveChanges) para no reabrir la amplificación de escritura, y
-        // el mensaje externo es el MISMO que el de "no aprovisionado" para no dar un oráculo de
-        // qué dispositivos existen en otros tenants; el código interno y el log sí distinguen.
-        if (request.CredentialTenantId.HasValue && device.TenantId != request.CredentialTenantId.Value)
-        {
-            _logger.LogWarning(
-                "Trama RECHAZADA por tenant cruzado: credencial del tenant {CredentialTenant} intentó publicar como el dispositivo {ChipId} del tenant {DeviceTenant}.",
-                request.CredentialTenantId.Value, device.ChipId, device.TenantId);
+                bool shouldAudit = _unprovisionedAuditThrottle?.ShouldAudit(ev.DeviceIdentifier) ?? true;
+                if (_auditLogRepository != null && shouldAudit)
+                {
+                    var auditLog = new AuditLog(
+                        id: Guid.NewGuid(),
+                        tenantId: Guid.Empty,
+                        userId: null,
+                        username: "System.Ingestion",
+                        action: "DeviceDiscovered",
+                        details: $"Unprovisioned device '{ev.DeviceIdentifier}' detected on topic '{request.Topic}'. Telemetry rejected.",
+                        ipAddress: null,
+                        userAgent: "IoT.Worker");
 
-            return Result.Failure(new Error("Ingestion.DeviceNotProvisioned",
-                $"Device with ChipId '{ev.DeviceIdentifier}' is not provisioned in the system. Telemetry rejected."));
-        }
+                    await _auditLogRepository.AddAsync(auditLog, cancellationToken);
+                    await _unitOfWork.SaveChangesAsync(cancellationToken);
+                }
 
-        // E1-04: Bind the resolved device's tenant to the ambient tenant context.
-        // Desde aquí las escrituras (telemetría, posiciones, comandos) quedan RLS-scoped al
-        // tenant del dispositivo: se desactiva la operación de sistema abierta para la resolución.
-        if (_tenantContext != null)
-        {
-            _tenantContext.TenantId = device.TenantId;
-            _tenantContext.IsSystemOperation = false;
-        }
+                return Result.Failure(new Error("Ingestion.DeviceNotProvisioned",
+                    $"Device with ChipId '{ev.DeviceIdentifier}' is not provisioned in the system. Telemetry rejected."));
+            }
 
-        if (device.AdminStatus != DeviceAdminStatus.Active)
-        {
-            _logger.LogWarning("Device {ChipId} is suspended or revoked. Rejecting telemetry.", device.ChipId);
-            return Result.Failure(new Error("Ingestion.DeviceNotActive", $"Device '{device.ChipId}' is not active."));
-        }
+            // Verify per-device HTTP credentials directly against the canonical decoded device entity
+            // (eliminates any parser differential between controller pre-checks and protocol adapters).
+            if (request.EnforceHttpDeviceAuth && (device.HasMqttApiKey || request.RequireHttpDeviceKey))
+            {
+                if (_apiKeyService is null ||
+                    string.IsNullOrWhiteSpace(request.ProvidedDeviceKey) ||
+                    string.IsNullOrEmpty(device.MqttApiKeyHash) ||
+                    !_apiKeyService.Verify(request.ProvidedDeviceKey, device.MqttApiKeyHash))
+                {
+                    _logger.LogWarning(
+                        "HTTP/webhook ingestion rejected for decoded device '{ChipId}': missing or invalid device API key.",
+                        device.ChipId);
+                    return Result.Failure(new Error("Ingestion.UnauthorizedDeviceKey", "Invalid or missing device API key."));
+                }
+            }
+
+            if (request.CredentialTenantId.HasValue && device.TenantId != request.CredentialTenantId.Value)
+            {
+                _logger.LogWarning(
+                    "Trama RECHAZADA por tenant cruzado: credencial del tenant {CredentialTenant} intentó publicar como el dispositivo {ChipId} del tenant {DeviceTenant}.",
+                    request.CredentialTenantId.Value, device.ChipId, device.TenantId);
+
+                return Result.Failure(new Error("Ingestion.DeviceNotProvisioned",
+                    $"Device with ChipId '{ev.DeviceIdentifier}' is not provisioned in the system. Telemetry rejected."));
+            }
+
+            if (_tenantContext != null)
+            {
+                _tenantContext.TenantId = device.TenantId;
+                _tenantContext.IsSystemOperation = false;
+            }
+
+            if (device.AdminStatus != DeviceAdminStatus.Active)
+            {
+                _logger.LogWarning("Device {ChipId} is suspended or revoked. Rejecting telemetry.", device.ChipId);
+                return Result.Failure(new Error("Ingestion.DeviceNotActive", $"Device '{device.ChipId}' is not active."));
+            }
+
+            // 3. Cryptographic MessageId & Deduplication check (E2-03) — executed ONLY after auth/active validation
+            if (!deduplicatedEarly)
+            {
+                bool isDuplicate = await _stateCache.IsDuplicateMessageAsync(ev.DeviceIdentifier, ev.RecordedAt, messageId, TimeSpan.FromMinutes(30), cancellationToken);
+                if (isDuplicate)
+                {
+                    Common.Observability.IoTMetrics.TelemetryDeduplicatedCounter.Add(1);
+                    _logger.LogDebug("Duplicate message discarded for device '{DeviceIdentifier}', MsgId: {MessageId}", ev.DeviceIdentifier, messageId);
+                    return Result.Success();
+                }
+            }
 
         // === TB-2: Costura de convertidor dinámico por tenant (adopción ThingsBoard) =================
         // Con el tenant del dispositivo ya resuelto y fijado, si ESTE tenant tiene un convertidor
@@ -841,5 +860,18 @@ public sealed class IngestTelemetryCommandHandler : IRequestHandler<IngestTeleme
         if (t.StartsWith("webhook/", StringComparison.OrdinalIgnoreCase)) return "webhook/+";
         if (t.Equals("telemetry", StringComparison.OrdinalIgnoreCase)) return "telemetry";
         return "other";
+    }
+
+    private static string NormalizeSourceForMetrics(string? source)
+    {
+        if (string.IsNullOrWhiteSpace(source)) return "unknown";
+        var s = source.Trim().ToLowerInvariant();
+        if (s.StartsWith("webhook:", StringComparison.Ordinal)) return "webhook";
+        if (s.StartsWith("tcp-", StringComparison.Ordinal)) return s.Length <= 24 ? s : "tcp";
+        return s switch
+        {
+            "http" or "mqtt" or "real" or "tcp" or "simulated" or "simulator" or "worker" => s,
+            _ => "other"
+        };
     }
 }

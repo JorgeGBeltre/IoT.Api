@@ -21,19 +21,22 @@ public sealed class RotateDeviceApiKeyCommandHandler : IRequestHandler<RotateDev
     private readonly IMqttConnectionInfoProvider _connectionInfo;
     private readonly IUnitOfWork _unitOfWork;
     private readonly IMqttSessionRevoker? _sessionRevoker;
+    private readonly ITcpCommandGateway? _tcpCommandGateway;
 
     public RotateDeviceApiKeyCommandHandler(
         IDeviceRepository deviceRepository,
         IDeviceApiKeyService apiKeyService,
         IMqttConnectionInfoProvider connectionInfo,
         IUnitOfWork unitOfWork,
-        IMqttSessionRevoker? sessionRevoker = null)
+        IMqttSessionRevoker? sessionRevoker = null,
+        ITcpCommandGateway? tcpCommandGateway = null)
     {
         _deviceRepository = deviceRepository;
         _apiKeyService = apiKeyService;
         _connectionInfo = connectionInfo;
         _unitOfWork = unitOfWork;
         _sessionRevoker = sessionRevoker;
+        _tcpCommandGateway = tcpCommandGateway;
     }
 
     public async Task<Result<DeviceCredentialsDto>> Handle(RotateDeviceApiKeyCommand request, CancellationToken cancellationToken)
@@ -65,6 +68,8 @@ public sealed class RotateDeviceApiKeyCommandHandler : IRequestHandler<RotateDev
             await _sessionRevoker.RevokeSessionAsync(
                 device.ChipId, "la ApiKey MQTT del dispositivo se rotó", cancellationToken);
         }
+
+        _tcpCommandGateway?.DisconnectSession(device.ChipId);
 
         return Result<DeviceCredentialsDto>.Success(
             DeviceCredentialsMapper.ToDto(device, _connectionInfo, plaintextKey: plainKey));

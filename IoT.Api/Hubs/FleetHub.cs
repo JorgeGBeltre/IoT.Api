@@ -41,9 +41,19 @@ public sealed class FleetHub : Hub
 
         if (Context.User is not null && IoT.Api.Common.AuthorizationPolicies.IsSubCustomerScoped(Context.User))
         {
-            _logger.LogWarning("Security Violation: Sub-customer connection {ConnectionId} attempted to join root tenant group tenant_{TenantId}",
-                Context.ConnectionId, requestedTenant);
-            throw new HubException("Los usuarios acotados a un sub-cliente deben suscribirse por dispositivo visible.");
+            await PopulateCallerScopeAsync(requestedTenant);
+            var visibleDevices = await _deviceRepository.GetByTenantAsync(requestedTenant, null, Context.ConnectionAborted);
+            if (visibleDevices is not null)
+            {
+                foreach (var dev in visibleDevices)
+                {
+                    await Groups.AddToGroupAsync(Context.ConnectionId, $"device_{dev.Id}", Context.ConnectionAborted);
+                }
+            }
+            _logger.LogInformation(
+                "Sub-customer client {ConnectionId} joined {Count} subtree-scoped device group(s) in tenant {TenantId}",
+                Context.ConnectionId, visibleDevices?.Count ?? 0, requestedTenant);
+            return;
         }
 
         // Nombre de grupo normalizado (Guid "D", minúsculas) para coincidir exactamente con
@@ -51,6 +61,25 @@ public sealed class FleetHub : Hub
         string groupName = $"tenant_{requestedTenant}";
         await Groups.AddToGroupAsync(Context.ConnectionId, groupName);
         _logger.LogInformation("Client {ConnectionId} joined fleet group {GroupName}", Context.ConnectionId, groupName);
+    }
+
+    private async Task PopulateCallerScopeAsync(Guid tenantId)
+    {
+        if (_tenantContext is null) return;
+        _tenantContext.TenantId = tenantId;
+        _tenantContext.IsSystemOperation = false;
+        var customerPath = Context.User?.FindFirst("customer_path")?.Value;
+        var rawCustomerId = Context.User?.FindFirst("customer_id")?.Value;
+        if (!string.IsNullOrWhiteSpace(customerPath) && Guid.TryParse(rawCustomerId, out var cid) && cid != Guid.Empty)
+        {
+            _tenantContext.CustomerId = cid;
+            _tenantContext.CustomerPath = customerPath;
+            if (_customerRepository is not null)
+            {
+                _tenantContext.CustomerSubtreeIds = await _customerRepository.GetSubtreeIdsAsync(
+                    customerPath, Context.ConnectionAborted);
+            }
+        }
     }
 
     public async Task LeaveTenantFleet(string tenantId)

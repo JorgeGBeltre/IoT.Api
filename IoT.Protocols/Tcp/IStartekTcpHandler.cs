@@ -41,7 +41,11 @@ public sealed class IStartekTcpHandler : ITcpProtocolHandler
     {
         if (string.IsNullOrWhiteSpace(commandText)) return null;
         string cmd = commandText.Trim();
-        if (!cmd.EndsWith("\r\n")) cmd += "\r\n";
-        return System.Text.Encoding.ASCII.GetBytes(cmd);
+        if (string.IsNullOrWhiteSpace(cmd) || cmd.IndexOfAny(['\r', '\n', '\0']) >= 0) return null;
+        foreach (char ch in cmd)
+        {
+            if (ch < 0x20 || ch > 0x7E) return null;
+        }
+        return System.Text.Encoding.ASCII.GetBytes(cmd + "\r\n");
     }
 }

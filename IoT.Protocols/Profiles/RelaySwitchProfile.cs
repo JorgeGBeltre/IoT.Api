@@ -18,7 +18,9 @@ public sealed class RelaySwitchProfile : IDeviceProfile
 
     public IReadOnlyList<CapabilityType> SupportedCapabilities { get; } =
     [
-        CapabilityType.Switch
+        CapabilityType.Switch,
+        CapabilityType.Ota,
+        CapabilityType.Health
     ];
 
     // Patrones de telemetría. Se conservan los históricos y se añade el canal REAL del
@@ -93,17 +95,13 @@ public sealed class RelaySwitchProfile : IDeviceProfile
             return "sync_states";
         }
 
+        // Reserved management actions must use their dedicated topics/endpoints, never general command passthrough
         if (string.Equals(cmd, "set_timers", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(cmd, "timers", StringComparison.OrdinalIgnoreCase))
+            string.Equals(cmd, "timers", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(cmd, "set_wifi", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(cmd, "unlink_account", StringComparison.OrdinalIgnoreCase))
         {
-            if (string.IsNullOrWhiteSpace(payloadJson))
-            {
-                return "{\"action\":\"set_timers\",\"timers\":[]}";
-            }
-            string trimmedTimers = payloadJson.Trim();
-            return trimmedTimers.StartsWith('[')
-                ? $"{{\"action\":\"set_timers\",\"timers\":{trimmedTimers}}}"
-                : trimmedTimers;
+            return null;
         }
 
         var (channel, state) = ParseChannelAndState(payloadJson);
@@ -167,7 +165,6 @@ public sealed class RelaySwitchProfile : IDeviceProfile
 
             int? channel = null;
             if (TryGetPropertyCaseInsensitive(root, "channel", out var chEl) ||
-                TryGetPropertyCaseInsensitive(root, "outlet", out chEl) ||
                 TryGetPropertyCaseInsensitive(root, "relay", out chEl))
             {
                 if (chEl.ValueKind == JsonValueKind.Number && chEl.TryGetInt32(out int chNum))
@@ -177,6 +174,18 @@ public sealed class RelaySwitchProfile : IDeviceProfile
                 else if (chEl.ValueKind == JsonValueKind.String && int.TryParse(chEl.GetString(), out int chParsed))
                 {
                     channel = chParsed <= 0 ? chParsed + 1 : chParsed;
+                }
+            }
+            else if (TryGetPropertyCaseInsensitive(root, "outlet", out var outletEl))
+            {
+                // "outlet" is 0-based across firmware (outlet 0 -> switch1, outlet 1 -> switch2)
+                if (outletEl.ValueKind == JsonValueKind.Number && outletEl.TryGetInt32(out int outNum))
+                {
+                    channel = outNum < 0 ? 1 : outNum + 1;
+                }
+                else if (outletEl.ValueKind == JsonValueKind.String && int.TryParse(outletEl.GetString(), out int outParsed))
+                {
+                    channel = outParsed < 0 ? 1 : outParsed + 1;
                 }
             }
 

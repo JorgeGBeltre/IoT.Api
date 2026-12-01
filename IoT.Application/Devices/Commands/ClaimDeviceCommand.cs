@@ -31,7 +31,8 @@ public sealed record ClaimDeviceCommand(
     string? Manufacturer = null,
     string? MacAddress = null,
     Guid? TargetCustomerId = null,
-    string? IssuedBy = null) : IRequest<Result<DeviceProvisioningResultDto>>;
+    string? IssuedBy = null,
+    bool AllowCustomerReassignment = true) : IRequest<Result<DeviceProvisioningResultDto>>;
 
 public sealed class ClaimDeviceCommandHandler
     : IRequestHandler<ClaimDeviceCommand, Result<DeviceProvisioningResultDto>>
@@ -75,7 +76,7 @@ public sealed class ClaimDeviceCommandHandler
         ClaimDeviceCommand request,
         CancellationToken cancellationToken)
     {
-        string chipId = request.ChipId?.Trim() ?? string.Empty;
+        string chipId = ProvisionDeviceCommandHandler.NormalizeChipIdentifier(request.ChipId);
         if (string.IsNullOrWhiteSpace(chipId))
         {
             return Result<DeviceProvisioningResultDto>.Failure(
@@ -83,13 +84,30 @@ public sealed class ClaimDeviceCommandHandler
         }
 
         string claimSecret = request.ClaimSecret?.Trim() ?? string.Empty;
-        if (string.IsNullOrWhiteSpace(claimSecret) || claimSecret.Length < 6)
+        if (string.IsNullOrWhiteSpace(claimSecret) || claimSecret.Length < 8)
         {
             return Result<DeviceProvisioningResultDto>.Failure(
-                new Error("Device.InvalidClaimSecret", "El token de reclamación (bind_token / device_key) debe tener al menos 6 caracteres."));
+                new Error("Device.InvalidClaimSecret", "El token de reclamación (bind_token / device_key) debe tener al menos 8 caracteres."));
         }
 
+        // Reject deterministic legacy MAC XOR secrets (MAC ^ 0x5A5A5A5A5A5A)
+        string? legacyDerivedKey = UnlinkDeviceCommandHandler.TryDeriveDefaultEsp32DeviceKey(chipId);
+        if (!string.IsNullOrEmpty(legacyDerivedKey) && ConstantTimeEquals(claimSecret, legacyDerivedKey))
+        {
+            return Result<DeviceProvisioningResultDto>.Failure(
+                new Error("Device.InvalidClaimSecret", "No se permiten claves derivadas determinísticamente del ChipId como secreto de reclamación."));
+        }
+
+        // Snapshot caller hierarchy BEFORE BeginSystemOperation() clears CustomerId / CustomerSubtreeIds!
+        Guid? callerCustomerId = _tenantContext.CustomerId;
+        string? callerCustomerPath = _tenantContext.CustomerPath;
+        IReadOnlyCollection<Guid>? callerSubtreeIds = _tenantContext.CustomerSubtreeIds is null
+            ? null
+            : _tenantContext.CustomerSubtreeIds.ToArray();
+        bool isSubCustomerCaller = !string.IsNullOrEmpty(callerCustomerPath) || callerSubtreeIds is not null;
+
         var existing = await _deviceRepository.GetByChipIdAsync(request.TenantId, chipId, cancellationToken);
+        bool loadedCrossSubtreeFromRootPool = false;
         if (existing is null)
         {
             using (_tenantContext.BeginSystemOperation())
@@ -104,13 +122,40 @@ public sealed class ClaimDeviceCommandHandler
                     }
 
                     var rootCustomerId = await _customerRepository.GetRootCustomerIdAsync(request.TenantId, cancellationToken);
-                    bool isUnassignedAtTenantRoot = rootCustomerId.HasValue && globalExisting.CustomerId == rootCustomerId.Value;
-                    bool isWithinCallerSubtree = _tenantContext.CustomerSubtreeIds is null ||
-                                                 (globalExisting.CustomerId.HasValue && _tenantContext.CustomerSubtreeIds.Contains(globalExisting.CustomerId.Value));
-                    if (!isUnassignedAtTenantRoot && !isWithinCallerSubtree)
+                    bool isAtTenantRoot = rootCustomerId.HasValue && globalExisting.CustomerId == rootCustomerId.Value;
+                    bool isWithinCallerSubtree = !isSubCustomerCaller ||
+                                                 (callerSubtreeIds is not null &&
+                                                  globalExisting.CustomerId.HasValue &&
+                                                  callerSubtreeIds.Contains(globalExisting.CustomerId.Value));
+
+                    if (!isWithinCallerSubtree)
                     {
-                        return Result<DeviceProvisioningResultDto>.Failure(
-                            new Error("Device.ChipIdTaken", $"ChipId '{chipId}' ya está asignado a otro cliente de la organización."));
+                        // Sub-customers may NEVER claim sibling/non-root ancestor devices, and may only claim a root-owned
+                        // device when it is explicitly marked claimable/preprovisioned or unlinked.
+                        if (!isAtTenantRoot)
+                        {
+                            return Result<DeviceProvisioningResultDto>.Failure(
+                                new Error("Device.ChipIdTaken", $"ChipId '{chipId}' ya está registrado en la plataforma."));
+                        }
+
+                        var rootServerAttrs = await _attributeRepository.GetByDeviceAndScopeAsync(
+                            globalExisting.Id, AttributeScope.Server, cancellationToken);
+                        string? claimableFlag = rootServerAttrs.FirstOrDefault(a => string.Equals(a.Key, "claimable", StringComparison.OrdinalIgnoreCase))?.Value;
+                        string? pairingModeAttr = rootServerAttrs.FirstOrDefault(a => string.Equals(a.Key, "pairing_mode", StringComparison.OrdinalIgnoreCase))?.Value;
+                        bool isUnlinked = _unlinkedDeviceRegistry is not null &&
+                                          await _unlinkedDeviceRegistry.GetAsync(chipId, cancellationToken) is not null;
+                        bool explicitlyClaimableAtRoot =
+                            string.Equals(claimableFlag, "true", StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(pairingModeAttr, "preprovisioned", StringComparison.OrdinalIgnoreCase) ||
+                            isUnlinked;
+
+                        if (!explicitlyClaimableAtRoot)
+                        {
+                            return Result<DeviceProvisioningResultDto>.Failure(
+                                new Error("Device.ChipIdTaken", $"ChipId '{chipId}' ya está registrado en la plataforma."));
+                        }
+
+                        loadedCrossSubtreeFromRootPool = true;
                     }
 
                     existing = globalExisting;
@@ -129,6 +174,7 @@ public sealed class ClaimDeviceCommandHandler
 
             string? storedBindToken = serverAttrs.FirstOrDefault(a => string.Equals(a.Key, "bind_token", StringComparison.OrdinalIgnoreCase))?.Value;
             string? storedDeviceKey = serverAttrs.FirstOrDefault(a => string.Equals(a.Key, "device_key", StringComparison.OrdinalIgnoreCase))?.Value;
+            string? storedOtaHmacKey = serverAttrs.FirstOrDefault(a => string.Equals(a.Key, "ota_hmac_key", StringComparison.OrdinalIgnoreCase))?.Value;
 
             bool hasConfiguredSecret = !string.IsNullOrWhiteSpace(storedBindToken) || !string.IsNullOrWhiteSpace(storedDeviceKey);
             if (!hasConfiguredSecret)
@@ -145,13 +191,20 @@ public sealed class ClaimDeviceCommandHandler
                     new Error("Device.InvalidClaimSecret", "El token de reclamación no coincide con el bind_token o device_key registrado del dispositivo."));
             }
 
-            Guid? targetCustomer = request.TargetCustomerId ?? _tenantContext.CustomerId;
+            Guid? targetCustomer = request.TargetCustomerId ?? callerCustomerId;
             if (targetCustomer.HasValue && targetCustomer.Value != Guid.Empty)
             {
-                if (_tenantContext.CustomerSubtreeIds is not null && !_tenantContext.CustomerSubtreeIds.Contains(targetCustomer.Value))
+                if (callerSubtreeIds is not null && !callerSubtreeIds.Contains(targetCustomer.Value))
                 {
                     return Result<DeviceProvisioningResultDto>.Failure(
                         new Error("Customer.Forbidden", "El nodo Customer destino está fuera del subárbol autorizado del usuario."));
+                }
+
+                bool changesOwner = existing.CustomerId != targetCustomer.Value;
+                if (changesOwner && !request.AllowCustomerReassignment && !loadedCrossSubtreeFromRootPool)
+                {
+                    return Result<DeviceProvisioningResultDto>.Failure(
+                        new Error("Customer.Forbidden", "Se requiere rol de administrador de cliente (CustomerAdmin) para reasignar el nodo dueño de un dispositivo existente."));
                 }
 
                 existing.AssignToCustomer(targetCustomer.Value);
@@ -163,12 +216,15 @@ public sealed class ClaimDeviceCommandHandler
                 return Result<DeviceProvisioningResultDto>.Failure(keyErr);
             }
 
-            string effectiveDeviceKey = !string.IsNullOrWhiteSpace(storedDeviceKey)
+            bool deviceKeyWasMintedNow = string.IsNullOrWhiteSpace(storedDeviceKey);
+            string effectiveDeviceKey = !deviceKeyWasMintedNow
                 ? storedDeviceKey!
                 : Guid.NewGuid().ToString("D");
-            string effectiveBindToken = !string.IsNullOrWhiteSpace(storedBindToken)
-                ? storedBindToken!
-                : $"bt_{Guid.NewGuid():N}"[..19];
+            // Always rotate bind_token upon successful claim so previous installer/owner tokens cannot re-claim!
+            string rotatedBindToken = $"bt_{Guid.NewGuid():N}"[..19];
+            string effectiveOtaHmacKey = !string.IsNullOrWhiteSpace(storedOtaHmacKey)
+                ? storedOtaHmacKey!
+                : ProvisionDeviceCommandHandler.MintOtaHmacKeyHex();
 
             using (_tenantContext.BeginSystemOperation())
             {
@@ -176,10 +232,19 @@ public sealed class ClaimDeviceCommandHandler
                 await _attributeRepository.UpsertAsync(
                     existing.TenantId, existing.Id, AttributeScope.Server, "device_key", effectiveDeviceKey, cancellationToken);
                 await _attributeRepository.UpsertAsync(
-                    existing.TenantId, existing.Id, AttributeScope.Server, "bind_token", effectiveBindToken, cancellationToken);
+                    existing.TenantId, existing.Id, AttributeScope.Server, "bind_token", rotatedBindToken, cancellationToken);
+                await _attributeRepository.UpsertAsync(
+                    existing.TenantId, existing.Id, AttributeScope.Server, "ota_hmac_key", effectiveOtaHmacKey, cancellationToken);
+                await _attributeRepository.UpsertAsync(
+                    existing.TenantId, existing.Id, AttributeScope.Server, "claimable", "false", cancellationToken);
                 await _attributeRepository.UpsertAsync(
                     existing.TenantId, existing.Id, AttributeScope.Server, "pairing_mode", "claim", cancellationToken);
                 await _unitOfWork.SaveChangesAsync(cancellationToken);
+            }
+
+            if (_unlinkedDeviceRegistry is not null)
+            {
+                await _unlinkedDeviceRegistry.ClearAsync(existing.ChipId, cancellationToken);
             }
 
             if (_sessionRevoker is not null)
@@ -191,13 +256,20 @@ public sealed class ClaimDeviceCommandHandler
             _tcpCommandGateway?.DisconnectSession(existing.ChipId);
 
             var creds = DeviceCredentialsMapper.ToDto(existing, _connectionInfo, plainKey);
-            var bundles = DeviceProvisioningBundleBuilder.Build(creds, effectiveDeviceKey, effectiveBindToken);
+            var bundles = DeviceProvisioningBundleBuilder.Build(
+                creds,
+                effectiveDeviceKey,
+                rotatedBindToken,
+                otaHmacKey: effectiveOtaHmacKey);
+
+            // Do not disclose pre-existing storedDeviceKey in plaintext if the caller only knew bind_token
+            string? returnedDeviceKey = (deviceKeyWasMintedNow || matchesKey) ? effectiveDeviceKey : null;
 
             return Result<DeviceProvisioningResultDto>.Success(new DeviceProvisioningResultDto(
                 Created: false,
                 Credentials: creds,
-                DeviceKey: effectiveDeviceKey,
-                BindToken: effectiveBindToken,
+                DeviceKey: returnedDeviceKey,
+                BindToken: rotatedBindToken,
                 PairingMode: "claim",
                 Bundles: bundles));
         }
@@ -223,7 +295,7 @@ public sealed class ClaimDeviceCommandHandler
 
         var device = createResult.Value;
         var customerId = request.TargetCustomerId
-            ?? _tenantContext.CustomerId
+            ?? callerCustomerId
             ?? await _customerRepository.GetRootCustomerIdAsync(request.TenantId, cancellationToken);
 
         if (customerId is null || customerId.Value == Guid.Empty)
@@ -233,7 +305,7 @@ public sealed class ClaimDeviceCommandHandler
                 "El tenant no tiene un nodo Customer raíz al que asignar el dispositivo."));
         }
 
-        if (_tenantContext.CustomerSubtreeIds is not null && !_tenantContext.CustomerSubtreeIds.Contains(customerId.Value))
+        if (callerSubtreeIds is not null && !callerSubtreeIds.Contains(customerId.Value))
         {
             return Result<DeviceProvisioningResultDto>.Failure(new Error(
                 "Customer.Forbidden",
@@ -258,12 +330,16 @@ public sealed class ClaimDeviceCommandHandler
         }
 
         string newDeviceKey = claimSecret.Length == 36 ? claimSecret : Guid.NewGuid().ToString("D");
+        string newRotatedBindToken = $"bt_{Guid.NewGuid():N}"[..19];
+        string newOtaHmacKey = ProvisionDeviceCommandHandler.MintOtaHmacKeyHex();
 
         await _deviceRepository.AddAsync(device, cancellationToken);
         await _attributeRepository.UpsertAsync(
             device.TenantId, device.Id, AttributeScope.Server, "device_key", newDeviceKey, cancellationToken);
         await _attributeRepository.UpsertAsync(
-            device.TenantId, device.Id, AttributeScope.Server, "bind_token", claimSecret, cancellationToken);
+            device.TenantId, device.Id, AttributeScope.Server, "bind_token", newRotatedBindToken, cancellationToken);
+        await _attributeRepository.UpsertAsync(
+            device.TenantId, device.Id, AttributeScope.Server, "ota_hmac_key", newOtaHmacKey, cancellationToken);
         await _attributeRepository.UpsertAsync(
             device.TenantId, device.Id, AttributeScope.Server, "pairing_mode", "claim", cancellationToken);
         await _unitOfWork.SaveChangesAsync(cancellationToken);
@@ -273,13 +349,17 @@ public sealed class ClaimDeviceCommandHandler
         }
 
         var newCreds = DeviceCredentialsMapper.ToDto(device, _connectionInfo, newPlainKey);
-        var newBundles = DeviceProvisioningBundleBuilder.Build(newCreds, newDeviceKey, claimSecret);
+        var newBundles = DeviceProvisioningBundleBuilder.Build(
+            newCreds,
+            newDeviceKey,
+            newRotatedBindToken,
+            otaHmacKey: newOtaHmacKey);
 
         return Result<DeviceProvisioningResultDto>.Success(new DeviceProvisioningResultDto(
             Created: true,
             Credentials: newCreds,
             DeviceKey: newDeviceKey,
-            BindToken: claimSecret,
+            BindToken: newRotatedBindToken,
             PairingMode: "claim",
             Bundles: newBundles));
     }

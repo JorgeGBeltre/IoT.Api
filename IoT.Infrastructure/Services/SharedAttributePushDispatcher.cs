@@ -57,10 +57,11 @@ public sealed class SharedAttributePushDispatcher : ISharedAttributePushDispatch
 
         bool isGt06 = profile != null &&
                       (string.Equals(profile.TcpFamily, "GT06", StringComparison.OrdinalIgnoreCase) ||
+                       string.Equals(profile.TcpFamily, "Mictrack", StringComparison.OrdinalIgnoreCase) ||
                        string.Equals(profile.PrimaryTransport, "TCP-R12LF", StringComparison.OrdinalIgnoreCase));
 
-        // 1. Canal TCP binario para familia GT06 (ADR-015 D4)
-        if (isGt06)
+        // 1. Canal TCP binario para familia GT06/Mictrack (ADR-015 D4) — NUNCA sobre TCP sin autenticar si el equipo exige ApiKey MQTT
+        if (isGt06 && !device.HasMqttApiKey)
         {
             if (_tcpCommandGateway != null && _tcpCommandGateway.IsConnected(device.ChipId))
             {

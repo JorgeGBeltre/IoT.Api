@@ -14,15 +14,17 @@ publish/
 
 ## Secrets & Local Configuration
 .env
-.env.local
+.env.*
+!.env.example
 *.pfx
 *.pem
 *.key
 
-## Database & Local Logs
+## Database, Storage & Local Logs
 *.db
 *.sqlite
 logs/
 data/
+storage/
 backups/
 *.dump

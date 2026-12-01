@@ -46,7 +46,8 @@ public static class DeviceProvisioningBundleBuilder
         string bindToken,
         string? wifiSsid = null,
         string? wifiPassword = null,
-        IReadOnlyDictionary<string, string?>? deviceParameters = null)
+        IReadOnlyDictionary<string, string?>? deviceParameters = null,
+        string? otaHmacKey = null)
     {
         string ssid = wifiSsid?.Trim() ?? string.Empty;
         string pass = wifiPassword ?? string.Empty;
@@ -56,6 +57,11 @@ public static class DeviceProvisioningBundleBuilder
         string host = credentials.BrokerHost;
         int port = credentials.BrokerPort;
         bool useTls = credentials.BrokerTls;
+        string? effectiveOtaHmacKey = !string.IsNullOrWhiteSpace(otaHmacKey)
+            ? otaHmacKey.Trim()
+            : (deviceParameters != null && deviceParameters.TryGetValue("ota_hmac_key", out var paramHmac) && !string.IsNullOrWhiteSpace(paramHmac)
+                ? paramHmac.Trim()
+                : null);
 
         // 1. BLE Schema A (Service 12345678-1234-1234-1234-123456789abc, Char ...0014)
         var bleSchemaA = new Dictionary<string, object?>
@@ -70,6 +76,10 @@ public static class DeviceProvisioningBundleBuilder
             ["devicekey"] = deviceKey,
             ["bind_token"] = bindToken
         };
+        if (!string.IsNullOrWhiteSpace(effectiveOtaHmacKey))
+        {
+            bleSchemaA["ota_hmac_key"] = effectiveOtaHmacKey;
+        }
         if (hasWifi)
         {
             bleSchemaA["ssid"] = ssid;
@@ -98,6 +108,10 @@ public static class DeviceProvisioningBundleBuilder
         {
             kvParts.Add($"apn_user={SanitizeKv(apnUserVal)}");
         }
+        if (!string.IsNullOrWhiteSpace(effectiveOtaHmacKey))
+        {
+            kvParts.Add($"ota_hmac_key={SanitizeKv(effectiveOtaHmacKey)}");
+        }
         string bleSchemaAKv = string.Join(";", kvParts);
 
         // 2. BLE Schema B (Service 4fafc201-1fb5-459e-8fcc-c5c9c331914b, Char beb5483e-...-ea07361b26a8)
@@ -112,6 +126,10 @@ public static class DeviceProvisioningBundleBuilder
             ["devicekey"] = deviceKey,
             ["bind_token"] = bindToken
         };
+        if (!string.IsNullOrWhiteSpace(effectiveOtaHmacKey))
+        {
+            bleSchemaB["ota_hmac_key"] = effectiveOtaHmacKey;
+        }
         if (hasWifi)
         {
             bleSchemaB["ssid"] = ssid;
@@ -139,6 +157,10 @@ public static class DeviceProvisioningBundleBuilder
             ["token"] = bindToken,
             ["deviceid"] = chipId
         };
+        if (!string.IsNullOrWhiteSpace(effectiveOtaHmacKey))
+        {
+            softAp["ota_hmac_key"] = effectiveOtaHmacKey;
+        }
         if (hasWifi)
         {
             softAp["ssid"] = ssid;
@@ -166,6 +188,10 @@ public static class DeviceProvisioningBundleBuilder
             ["devicekey"] = deviceKey,
             ["bind_token"] = bindToken
         };
+        if (!string.IsNullOrWhiteSpace(effectiveOtaHmacKey))
+        {
+            lanConfigData["ota_hmac_key"] = effectiveOtaHmacKey;
+        }
         if (hasWifi)
         {
             lanConfigData["ssid"] = ssid;
@@ -178,7 +204,7 @@ public static class DeviceProvisioningBundleBuilder
             lanConfigInnerJson,
             deviceKey,
             chipId,
-            selfApikey: apiKey);
+            endpoint: "/zeroconf/config");
 
         // 5. Comandos USB Serial (AT+ y JSON por UART)
         var serialCommands = new List<string>

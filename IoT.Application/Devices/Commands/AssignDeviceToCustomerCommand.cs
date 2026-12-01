@@ -22,17 +22,20 @@ public sealed class AssignDeviceToCustomerCommandHandler : IRequestHandler<Assig
     private readonly ICustomerRepository _customerRepository;
     private readonly ITenantContext _tenantContext;
     private readonly IUnitOfWork _unitOfWork;
+    private readonly IFleetNotificationService? _notificationService;
 
     public AssignDeviceToCustomerCommandHandler(
         IDeviceRepository deviceRepository,
         ICustomerRepository customerRepository,
         ITenantContext tenantContext,
-        IUnitOfWork unitOfWork)
+        IUnitOfWork unitOfWork,
+        IFleetNotificationService? notificationService = null)
     {
         _deviceRepository = deviceRepository;
         _customerRepository = customerRepository;
         _tenantContext = tenantContext;
         _unitOfWork = unitOfWork;
+        _notificationService = notificationService;
     }
 
     public async Task<Result> Handle(AssignDeviceToCustomerCommand request, CancellationToken cancellationToken)
@@ -75,6 +78,11 @@ public sealed class AssignDeviceToCustomerCommandHandler : IRequestHandler<Assig
         device.AssignToCustomer(target.Id);
         _deviceRepository.Update(device);
         await _unitOfWork.SaveChangesAsync(cancellationToken);
+
+        if (_notificationService is not null)
+        {
+            await _notificationService.EvictStaleDeviceSubscribersAsync(device.Id, target.Id, cancellationToken);
+        }
 
         return Result.Success();
     }

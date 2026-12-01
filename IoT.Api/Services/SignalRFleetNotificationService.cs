@@ -96,6 +96,28 @@ public sealed class SignalRFleetNotificationService : IFleetNotificationService
         await _hubContext.Clients.Group(deviceGroup).SendAsync("DeviceAlertReceived", payload, cancellationToken);
     }
 
+    public async Task EvictStaleDeviceSubscribersAsync(
+        Guid deviceId,
+        Guid newCustomerId,
+        CancellationToken cancellationToken = default)
+    {
+        var evictedConnections = FleetHub.CollectStaleConnectionsForDevice(deviceId, newCustomerId);
+        if (evictedConnections.Count == 0)
+        {
+            return;
+        }
+
+        string deviceGroup = $"device_{deviceId}";
+        foreach (var connId in evictedConnections)
+        {
+            await _hubContext.Groups.RemoveFromGroupAsync(connId, deviceGroup, cancellationToken);
+        }
+
+        _logger.LogInformation(
+            "Evicted {Count} stale SignalR subscriber(s) from {DeviceGroup} after reassignment to customer {CustomerId}",
+            evictedConnections.Count, deviceGroup, newCustomerId);
+    }
+
     public async Task NotifyCommandStatusUpdatedAsync(
         Guid tenantId,
         Guid deviceId,

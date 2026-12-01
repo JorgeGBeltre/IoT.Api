@@ -90,13 +90,17 @@ public sealed class AcknowledgeDeviceCommandHandler : IRequestHandler<Acknowledg
         }
 
         string normalizedStatus = (request.Status ?? string.Empty).Trim().ToLowerInvariant();
+        string? safeResultJson = request.ResultPayload is null
+            ? null
+            : Ingestion.Commands.IngestTelemetryCommandHandler.EnsureJsonDocumentString(
+                IoT.Protocols.Security.TelemetryRedaction.RedactPayload(request.ResultPayload));
 
         switch (normalizedStatus)
         {
             case "delivered":
             case "accepted":
             case "received":
-                command.MarkAsDelivered(request.ResultPayload);
+                command.MarkAsDelivered(safeResultJson);
                 _logger.LogInformation("Command {CommandId} transitioned to Delivered", command.Id);
                 break;
 
@@ -107,7 +111,7 @@ public sealed class AcknowledgeDeviceCommandHandler : IRequestHandler<Acknowledg
             case "duplicate":
             case "success":
             case "ok":
-                command.Confirm(request.ResultPayload);
+                command.Confirm(safeResultJson);
                 _logger.LogInformation("Command {CommandId} transitioned to Confirmed", command.Id);
                 break;
 
@@ -123,9 +127,8 @@ public sealed class AcknowledgeDeviceCommandHandler : IRequestHandler<Acknowledg
                 break;
 
             default:
-                _logger.LogWarning("Unrecognized command ACK status '{Status}' for command {CommandId}", request.Status, command.Id);
-                command.Confirm(request.ResultPayload);
-                break;
+                _logger.LogWarning("Unrecognized command ACK status '{Status}' rejected for command {CommandId}", request.Status, command.Id);
+                return Result<Guid>.Failure(new Error("Command.InvalidAckStatus", $"Unrecognized command acknowledgement status '{request.Status}'."));
         }
 
         await _unitOfWork.SaveChangesAsync(cancellationToken);

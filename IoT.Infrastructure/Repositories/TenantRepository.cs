@@ -106,14 +106,22 @@ public sealed class DeviceCommandRepository : IDeviceCommandRepository
             query = query.Where(c => c.TenantId == tenantId.Value);
         }
 
-        var expired = await query.ToListAsync(cancellationToken);
-
-        if (expired.Count > 0)
+        try
         {
-            _context.DeviceCommands.RemoveRange(expired);
-            return await _context.SaveChangesAsync(cancellationToken);
+            return await query.ExecuteDeleteAsync(cancellationToken);
         }
+        catch (InvalidOperationException)
+        {
+            // Fallback for InMemory provider in test environments
+            var expired = await query.ToListAsync(cancellationToken);
 
-        return 0;
+            if (expired.Count > 0)
+            {
+                _context.DeviceCommands.RemoveRange(expired);
+                return await _context.SaveChangesAsync(cancellationToken);
+            }
+
+            return 0;
+        }
     }
 }

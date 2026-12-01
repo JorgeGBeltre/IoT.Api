@@ -85,11 +85,10 @@ public sealed class ProvisionDeviceCommandHandler
                 new Error("Device.InvalidChipId", "ChipId is required."));
         }
 
-        string resolvedDeviceKey = NormalizeDeviceKey(request.DeviceKey);
-        string resolvedBindToken = NormalizeBindToken(request.BindToken);
         string resolvedPairingMode = string.IsNullOrWhiteSpace(request.PairingMode)
             ? "ble"
             : request.PairingMode.Trim().ToLowerInvariant();
+        string? requestedOtaHmacKey = ExtractExplicitOtaHmacKey(request.DeviceParameters);
 
         // ¿Ya existe EN ESTE tenant? -> re-emparejamiento: se rota la ApiKey y se vuelve a
         // entregar el paquete. Cubre el equipo reseteado de fábrica que vuelve a parear y la
@@ -97,6 +96,28 @@ public sealed class ProvisionDeviceCommandHandler
         var existing = await _deviceRepository.GetByChipIdAsync(request.TenantId, chipId, cancellationToken);
         if (existing is not null)
         {
+            string? existingDeviceKey = null;
+            string? existingBindToken = null;
+            string? existingOtaHmacKey = null;
+            if (_attributeRepository is not null)
+            {
+                var existingServerAttrs = await _attributeRepository.GetByDeviceAndScopeAsync(
+                    existing.Id, AttributeScope.Server, cancellationToken);
+                existingDeviceKey = existingServerAttrs.FirstOrDefault(a => string.Equals(a.Key, "device_key", StringComparison.OrdinalIgnoreCase))?.Value;
+                existingBindToken = existingServerAttrs.FirstOrDefault(a => string.Equals(a.Key, "bind_token", StringComparison.OrdinalIgnoreCase))?.Value;
+                existingOtaHmacKey = existingServerAttrs.FirstOrDefault(a => string.Equals(a.Key, "ota_hmac_key", StringComparison.OrdinalIgnoreCase))?.Value;
+            }
+
+            string resolvedExistingDeviceKey = HasNonPlaceholderDeviceKey(request.DeviceKey)
+                ? request.DeviceKey!.Trim()
+                : (!string.IsNullOrWhiteSpace(existingDeviceKey) ? existingDeviceKey! : NormalizeDeviceKey(null));
+            string resolvedExistingBindToken = !string.IsNullOrWhiteSpace(request.BindToken)
+                ? request.BindToken.Trim()
+                : (!string.IsNullOrWhiteSpace(existingBindToken) ? existingBindToken! : NormalizeBindToken(null));
+            string resolvedExistingOtaHmacKey = !string.IsNullOrWhiteSpace(requestedOtaHmacKey)
+                ? requestedOtaHmacKey!
+                : (!string.IsNullOrWhiteSpace(existingOtaHmacKey) ? existingOtaHmacKey! : MintOtaHmacKeyHex());
+
             if (!string.IsNullOrWhiteSpace(request.Name))
             {
                 var renameRes = existing.Rename(request.Name);
@@ -123,8 +144,9 @@ public sealed class ProvisionDeviceCommandHandler
             _deviceRepository.Update(existing);
             await PersistProvisioningAttributesAsync(
                 existing,
-                resolvedDeviceKey,
-                resolvedBindToken,
+                resolvedExistingDeviceKey,
+                resolvedExistingBindToken,
+                resolvedExistingOtaHmacKey,
                 resolvedPairingMode,
                 request.DeviceParameters,
                 cancellationToken);
@@ -149,20 +171,27 @@ public sealed class ProvisionDeviceCommandHandler
             var reCreds = DeviceCredentialsMapper.ToDto(existing, _connectionInfo, rePlainKey);
             var reBundles = DeviceProvisioningBundleBuilder.Build(
                 reCreds,
-                resolvedDeviceKey,
-                resolvedBindToken,
+                resolvedExistingDeviceKey,
+                resolvedExistingBindToken,
                 request.WifiSsid,
                 request.WifiPassword,
-                request.DeviceParameters);
+                request.DeviceParameters,
+                resolvedExistingOtaHmacKey);
 
             return Result<DeviceProvisioningResultDto>.Success(new DeviceProvisioningResultDto(
                 Created: false,
                 Credentials: reCreds,
-                DeviceKey: resolvedDeviceKey,
-                BindToken: resolvedBindToken,
+                DeviceKey: resolvedExistingDeviceKey,
+                BindToken: resolvedExistingBindToken,
                 PairingMode: resolvedPairingMode,
                 Bundles: reBundles));
         }
+
+        string resolvedDeviceKey = NormalizeDeviceKey(request.DeviceKey);
+        string resolvedBindToken = NormalizeBindToken(request.BindToken);
+        string resolvedOtaHmacKey = !string.IsNullOrWhiteSpace(requestedOtaHmacKey)
+            ? requestedOtaHmacKey!
+            : MintOtaHmacKeyHex();
 
         // Unicidad GLOBAL del ChipId/IMEI: un equipo físico vive en un solo tenant. Mismo
         // chequeo y mismo error no-filtrante que CreateDeviceCommand (impide reclamar el equipo
@@ -216,6 +245,7 @@ public sealed class ProvisionDeviceCommandHandler
             device,
             resolvedDeviceKey,
             resolvedBindToken,
+            resolvedOtaHmacKey,
             resolvedPairingMode,
             request.DeviceParameters,
             cancellationToken);
@@ -234,7 +264,8 @@ public sealed class ProvisionDeviceCommandHandler
             resolvedBindToken,
             request.WifiSsid,
             request.WifiPassword,
-            request.DeviceParameters);
+            request.DeviceParameters,
+            resolvedOtaHmacKey);
 
         return Result<DeviceProvisioningResultDto>.Success(new DeviceProvisioningResultDto(
             Created: true,
@@ -249,6 +280,7 @@ public sealed class ProvisionDeviceCommandHandler
         Device device,
         string deviceKey,
         string bindToken,
+        string otaHmacKey,
         string pairingMode,
         IReadOnlyDictionary<string, string?>? deviceParameters,
         CancellationToken cancellationToken)
@@ -261,6 +293,8 @@ public sealed class ProvisionDeviceCommandHandler
         await _attributeRepository.UpsertAsync(
             device.TenantId, device.Id, AttributeScope.Server, "bind_token", bindToken, cancellationToken);
         await _attributeRepository.UpsertAsync(
+            device.TenantId, device.Id, AttributeScope.Server, "ota_hmac_key", otaHmacKey, cancellationToken);
+        await _attributeRepository.UpsertAsync(
             device.TenantId, device.Id, AttributeScope.Server, "pairing_mode", pairingMode, cancellationToken);
 
         if (deviceParameters is null)
@@ -272,10 +306,9 @@ public sealed class ProvisionDeviceCommandHandler
                 continue;
 
             string trimmedKey = key.Trim();
-            if (string.Equals(trimmedKey, "ota_hmac_key", StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(trimmedKey, "ota_hmac_key", StringComparison.OrdinalIgnoreCase) ||
+                SetDeviceAttributesCommandHandler.IsReservedServerKey(trimmedKey))
             {
-                await _attributeRepository.UpsertAsync(
-                    device.TenantId, device.Id, AttributeScope.Server, "ota_hmac_key", value.Trim(), cancellationToken);
                 continue;
             }
 
@@ -303,6 +336,7 @@ public sealed class ProvisionDeviceCommandHandler
             if (string.IsNullOrWhiteSpace(k) || string.IsNullOrWhiteSpace(v))
                 continue;
             if (string.Equals(k, "ota_hmac_key", StringComparison.OrdinalIgnoreCase) ||
+                SetDeviceAttributesCommandHandler.IsReservedServerKey(k.Trim()) ||
                 IsSensitiveParameterKey(k.Trim()))
             {
                 continue;
@@ -323,7 +357,7 @@ public sealed class ProvisionDeviceCommandHandler
         }
     }
 
-    private static string NormalizeChipIdentifier(string? rawChipId)
+    internal static string NormalizeChipIdentifier(string? rawChipId)
     {
         if (string.IsNullOrWhiteSpace(rawChipId))
         {
@@ -343,6 +377,27 @@ public sealed class ProvisionDeviceCommandHandler
 
         return trimmed;
     }
+
+    internal static string MintOtaHmacKeyHex() =>
+        Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+
+    private static string? ExtractExplicitOtaHmacKey(IReadOnlyDictionary<string, string?>? parameters)
+    {
+        if (parameters is null) return null;
+        foreach (var (k, v) in parameters)
+        {
+            if (string.Equals(k?.Trim(), "ota_hmac_key", StringComparison.OrdinalIgnoreCase) &&
+                !string.IsNullOrWhiteSpace(v))
+            {
+                return v.Trim();
+            }
+        }
+        return null;
+    }
+
+    private static bool HasNonPlaceholderDeviceKey(string? rawDeviceKey) =>
+        !string.IsNullOrWhiteSpace(rawDeviceKey) &&
+        !string.Equals(rawDeviceKey.Trim(), "00000000-0000-0000-0000-000000000000", StringComparison.OrdinalIgnoreCase);
 
     internal static bool IsSensitiveParameterKey(string key) =>
         string.Equals(key, "password", StringComparison.OrdinalIgnoreCase) ||

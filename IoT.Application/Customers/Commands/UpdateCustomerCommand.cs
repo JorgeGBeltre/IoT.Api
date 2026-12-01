@@ -55,6 +55,13 @@ public sealed class UpdateCustomerCommandHandler : IRequestHandler<UpdateCustome
                 "No se puede desactivar el customer raíz del tenant."));
         }
 
+        if (request.IsActive == true && !customer.IsActive && _tenantContext.CustomerId == customer.Id)
+        {
+            return Result<CustomerDto>.Failure(new Error(
+                "Customer.CannotSelfReactivate",
+                "Un nodo cliente desactivado sólo puede ser reactivado por un administrador de un nodo superior."));
+        }
+
         if (!string.IsNullOrWhiteSpace(request.Name))
         {
             customer.Rename(request.Name);

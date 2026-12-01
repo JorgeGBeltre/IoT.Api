@@ -235,31 +235,89 @@ public sealed class IngestTelemetryCommandHandler : IRequestHandler<IngestTeleme
                     $"Device with ChipId '{ev.DeviceIdentifier}' is not provisioned in the system. Telemetry rejected."));
             }
 
+            // Cap persisted RawPayload length to protect PostgreSQL JSONB storage from oversized pre-auth/authenticated blobs
+            if (ev.RawPayload is { Length: > 65_536 })
+            {
+                ev.RawPayload = System.Text.Json.JsonSerializer.Serialize(new
+                {
+                    truncated = true,
+                    originalBytes = ev.RawPayload.Length
+                });
+            }
+
             // Verify per-device HTTP credentials directly against the canonical decoded device entity
             // (eliminates any parser differential between controller pre-checks and protocol adapters).
-            if (request.EnforceHttpDeviceAuth && (device.HasMqttApiKey || request.RequireHttpDeviceKey))
+            bool hasVerifiedHttpCredential = false;
+            if (request.EnforceHttpDeviceAuth)
             {
-                if (_apiKeyService is null ||
-                    string.IsNullOrWhiteSpace(request.ProvidedDeviceKey) ||
-                    string.IsNullOrEmpty(device.MqttApiKeyHash) ||
-                    !_apiKeyService.Verify(request.ProvidedDeviceKey, device.MqttApiKeyHash))
+                if (device.HasMqttApiKey)
                 {
-                    _logger.LogWarning(
-                        "HTTP/webhook ingestion rejected for decoded device '{ChipId}': missing or invalid device API key.",
-                        device.ChipId);
+                    if (_apiKeyService is null ||
+                        string.IsNullOrWhiteSpace(request.ProvidedDeviceKey) ||
+                        string.IsNullOrEmpty(device.MqttApiKeyHash) ||
+                        !_apiKeyService.Verify(request.ProvidedDeviceKey, device.MqttApiKeyHash))
+                    {
+                        _logger.LogWarning(
+                            "HTTP/webhook ingestion rejected for decoded device '{ChipId}': missing or invalid device API key.",
+                            device.ChipId);
+                        return Result.Failure(new Error("Ingestion.UnauthorizedDeviceKey", "Invalid or missing device API key."));
+                    }
+                    hasVerifiedHttpCredential = true;
+                }
+                else if (!string.IsNullOrWhiteSpace(request.ProvidedDeviceKey) && _attributeRepository is not null)
+                {
+                    var srvAttrs = await _attributeRepository.GetByDeviceAndScopeAsync(device.Id, AttributeScope.Server, cancellationToken);
+                    string? storedDevKey = srvAttrs.FirstOrDefault(a => string.Equals(a.Key, "device_key", StringComparison.OrdinalIgnoreCase))?.Value;
+                    if (!string.IsNullOrWhiteSpace(storedDevKey) &&
+                        System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(
+                            System.Text.Encoding.UTF8.GetBytes(request.ProvidedDeviceKey.Trim()),
+                            System.Text.Encoding.UTF8.GetBytes(storedDevKey.Trim())))
+                    {
+                        hasVerifiedHttpCredential = true;
+                    }
+                    else if (request.RequireHttpDeviceKey)
+                    {
+                        return Result.Failure(new Error("Ingestion.UnauthorizedDeviceKey", "Invalid or missing device API key."));
+                    }
+                }
+                else if (request.RequireHttpDeviceKey)
+                {
                     return Result.Failure(new Error("Ingestion.UnauthorizedDeviceKey", "Invalid or missing device API key."));
                 }
             }
 
-            if (request.CredentialTenantId.HasValue && device.TenantId != request.CredentialTenantId.Value)
+            if (request.CredentialTenantId.HasValue)
             {
-                _logger.LogWarning(
-                    "Trama RECHAZADA por tenant cruzado: credencial del tenant {CredentialTenant} intentó publicar como el dispositivo {ChipId} del tenant {DeviceTenant}.",
-                    request.CredentialTenantId.Value, device.ChipId, device.TenantId);
+                if (device.TenantId != request.CredentialTenantId.Value)
+                {
+                    _logger.LogWarning(
+                        "Trama RECHAZADA por tenant cruzado: credencial del tenant {CredentialTenant} intentó publicar como el dispositivo {ChipId} del tenant {DeviceTenant}.",
+                        request.CredentialTenantId.Value, device.ChipId, device.TenantId);
 
-                return Result.Failure(new Error("Ingestion.DeviceNotProvisioned",
-                    $"Device with ChipId '{ev.DeviceIdentifier}' is not provisioned in the system. Telemetry rejected."));
+                    return Result.Failure(new Error("Ingestion.DeviceNotProvisioned",
+                        $"Device with ChipId '{ev.DeviceIdentifier}' is not provisioned in the system. Telemetry rejected."));
+                }
+
+                // Shared tenant BootstrapApiKey must NEVER bypass per-device HasMqttApiKey enforcement!
+                if (device.HasMqttApiKey)
+                {
+                    _logger.LogWarning(
+                        "Trama MQTT de bootstrap rechazada para '{ChipId}': el dispositivo tiene ApiKey propia y no admite credenciales compartidas.",
+                        device.ChipId);
+                    return Result.Failure(new Error("Ingestion.UnauthorizedDeviceKey",
+                        $"Device '{device.ChipId}' requires its dedicated per-device API key."));
+                }
             }
+
+            bool isPerDeviceTransportAuth =
+                !string.IsNullOrWhiteSpace(request.TransportDeviceIdentifier) &&
+                string.Equals(request.TransportDeviceIdentifier, device.ChipId, StringComparison.OrdinalIgnoreCase);
+            bool isTcpGatewayTransport =
+                request.TransportProtocol?.StartsWith("TCP-", StringComparison.OrdinalIgnoreCase) == true;
+            bool canMutateDeviceControlState =
+                (isPerDeviceTransportAuth && !isTcpGatewayTransport) || hasVerifiedHttpCredential;
+            bool canAcknowledgeDeviceCommands =
+                canMutateDeviceControlState || (isPerDeviceTransportAuth && isTcpGatewayTransport && !device.HasMqttApiKey);
 
             if (_tenantContext != null)
             {
@@ -383,34 +441,39 @@ public sealed class IngestTelemetryCommandHandler : IRequestHandler<IngestTeleme
                 cancellationToken: cancellationToken);
         }
 
-        // 5b. Monotonic state_version guard: never allow an out-of-order stale report to overwrite a newer verified physical state
-        if (!isStaleHistorical &&
-            ev.NumericMetrics.TryGetValue("state_version", out double incomingStateVer) &&
-            incomingStateVer > 0)
+        // 5b. Monotonic state_version guard: only per-device authenticated frames may advance Redis state_version
+        if (ev.NumericMetrics.TryGetValue("state_version", out double incomingStateVer))
         {
-            bool staleState = await _stateCache.IsStaleDeviceStateVersionAsync(
-                device.TenantId,
-                device.Id,
-                (long)incomingStateVer,
-                cancellationToken);
-
-            if (staleState)
+            if (!canMutateDeviceControlState || !double.IsFinite(incomingStateVer) || incomingStateVer < 1 || incomingStateVer > 1_000_000_000d)
             {
-                _logger.LogWarning(
-                    "Discarding stale switch state metrics for device {ChipId} on topic '{Topic}' (state_version={StateVer} < latest).",
-                    device.ChipId, request.Topic, (long)incomingStateVer);
+                ev.NumericMetrics.Remove("state_version");
+            }
+            else if (!isStaleHistorical)
+            {
+                bool staleState = await _stateCache.IsStaleDeviceStateVersionAsync(
+                    device.TenantId,
+                    device.Id,
+                    (long)incomingStateVer,
+                    cancellationToken);
 
-                var staleKeys = ev.NumericMetrics.Keys
-                    .Where(k =>
-                        k.StartsWith("switch_", StringComparison.OrdinalIgnoreCase) ||
-                        k.StartsWith("relay", StringComparison.OrdinalIgnoreCase) ||
-                        k.StartsWith("device_switch", StringComparison.OrdinalIgnoreCase) ||
-                        string.Equals(k, "state_version", StringComparison.OrdinalIgnoreCase))
-                    .ToList();
-
-                foreach (var k in staleKeys)
+                if (staleState)
                 {
-                    ev.NumericMetrics.Remove(k);
+                    _logger.LogWarning(
+                        "Discarding stale switch state metrics for device {ChipId} on topic '{Topic}' (state_version={StateVer} < latest).",
+                        device.ChipId, request.Topic, (long)incomingStateVer);
+
+                    var staleKeys = ev.NumericMetrics.Keys
+                        .Where(k =>
+                            k.StartsWith("switch_", StringComparison.OrdinalIgnoreCase) ||
+                            k.StartsWith("relay", StringComparison.OrdinalIgnoreCase) ||
+                            k.StartsWith("device_switch", StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(k, "state_version", StringComparison.OrdinalIgnoreCase))
+                        .ToList();
+
+                    foreach (var k in staleKeys)
+                    {
+                        ev.NumericMetrics.Remove(k);
+                    }
                 }
             }
         }
@@ -482,8 +545,9 @@ public sealed class IngestTelemetryCommandHandler : IRequestHandler<IngestTeleme
                 _logger.LogWarning(ex, "No se pudieron actualizar los atributos CLIENT de {ChipId}", device.ChipId);
             }
 
-            // 7c. Sincronización de temporizadores reportada por el dispositivo (p.ej. al completarse un timer 'once' o deshabilitarse uno vencido offline)
-            if (ev.Attributes.TryGetValue("timers_sync_json", out var syncedTimersJson) &&
+            // 7c. Sincronización de temporizadores reportada por el dispositivo (exige identidad autenticada por dispositivo + validación canónica)
+            if (canMutateDeviceControlState &&
+                ev.Attributes.TryGetValue("timers_sync_json", out var syncedTimersJson) &&
                 !string.IsNullOrWhiteSpace(syncedTimersJson))
             {
                 try
@@ -492,32 +556,36 @@ public sealed class IngestTelemetryCommandHandler : IRequestHandler<IngestTeleme
                         syncedTimersJson,
                         Devices.Commands.DeviceTimersJsonSettings.SerializerOptions);
 
-                    if (parsedTimers is not null && parsedTimers.Count <= Devices.Commands.DeviceTimersJsonSettings.MaxTimersPerDevice)
+                    if (parsedTimers is not null)
                     {
-                        string canonicalTimers = System.Text.Json.JsonSerializer.Serialize(
-                            parsedTimers,
-                            Devices.Commands.DeviceTimersJsonSettings.SerializerOptions);
-
-                        await _attributeRepository.UpsertAsync(
-                            device.TenantId,
-                            device.Id,
-                            AttributeScope.Shared,
-                            Devices.Commands.DeviceTimersJsonSettings.SharedAttributeKey,
-                            canonicalTimers,
-                            cancellationToken);
-
-                        await _unitOfWork.SaveChangesAsync(cancellationToken);
-
-                        if (_notificationService is not null)
+                        var normalizedTimersRes = Devices.Commands.UpsertDeviceTimersCommandHandler.ValidateAndNormalizeList(parsedTimers);
+                        if (normalizedTimersRes.IsSuccess)
                         {
-                            await _notificationService.NotifyDeviceAlertAsync(
+                            string canonicalTimers = System.Text.Json.JsonSerializer.Serialize(
+                                normalizedTimersRes.Value,
+                                Devices.Commands.DeviceTimersJsonSettings.SerializerOptions);
+
+                            await _attributeRepository.UpsertAsync(
                                 device.TenantId,
                                 device.Id,
-                                device.ChipId,
-                                "TIMERS_UPDATED",
+                                AttributeScope.Shared,
+                                Devices.Commands.DeviceTimersJsonSettings.SharedAttributeKey,
                                 canonicalTimers,
-                                DateTime.UtcNow,
                                 cancellationToken);
+
+                            await _unitOfWork.SaveChangesAsync(cancellationToken);
+
+                            if (_notificationService is not null)
+                            {
+                                await _notificationService.NotifyDeviceAlertAsync(
+                                    device.TenantId,
+                                    device.Id,
+                                    device.ChipId,
+                                    "TIMERS_UPDATED",
+                                    canonicalTimers,
+                                    DateTime.UtcNow,
+                                    cancellationToken);
+                            }
                         }
                     }
                 }
@@ -681,7 +749,9 @@ public sealed class IngestTelemetryCommandHandler : IRequestHandler<IngestTeleme
         }
 
         // 10. Correlación determinística de ACK de comandos MQTT (devices/{chipId}/commands/ack) y respuestas de terminal TCP
-        if (_commandRepository != null &&
+        //     Exige sesión autenticada del dispositivo para impedir forja de confirmaciones desde HTTP anónimo o bootstrap.
+        if (canMutateDeviceControlState &&
+            _commandRepository != null &&
             ev.Attributes.TryGetValue("ack_command_id", out var ackCommandIdRaw) &&
             !string.IsNullOrWhiteSpace(ackCommandIdRaw))
         {
@@ -702,6 +772,7 @@ public sealed class IngestTelemetryCommandHandler : IRequestHandler<IngestTeleme
                 {
                     string ackStatus = (ev.Attributes.TryGetValue("ack_status", out var s) ? s : "APPLIED").Trim().ToLowerInvariant();
                     bool isDupAck = ev.Attributes.TryGetValue("ack_duplicate", out var d) && d.Equals("true", StringComparison.OrdinalIgnoreCase);
+                    string safeAckJson = EnsureJsonDocumentString(ev.RawPayload);
 
                     if (ackStatus is "stale_rejected" or "failed" or "rejected" or "error")
                     {
@@ -715,11 +786,11 @@ public sealed class IngestTelemetryCommandHandler : IRequestHandler<IngestTeleme
                     }
                     else if (ackStatus is "delivered" or "accepted" or "received")
                     {
-                        ackCmd.MarkAsDelivered(ev.RawPayload);
+                        ackCmd.MarkAsDelivered(safeAckJson);
                     }
                     else if (!(isDupAck && ackCmd.Status == CommandStatus.Confirmed))
                     {
-                        ackCmd.Confirm(ev.RawPayload);
+                        ackCmd.Confirm(safeAckJson);
                     }
 
                     _commandRepository.Update(ackCmd);
@@ -746,7 +817,8 @@ public sealed class IngestTelemetryCommandHandler : IRequestHandler<IngestTeleme
                 _logger.LogWarning(ex, "Error correlacionando ACK MQTT de comando {AckId} para {ChipId}", ackCommandIdRaw, device.ChipId);
             }
         }
-        else if (_commandRepository != null &&
+        else if (canAcknowledgeDeviceCommands &&
+            _commandRepository != null &&
             ev.Attributes.TryGetValue("command_response", out var cmdResponse) &&
             !string.IsNullOrWhiteSpace(cmdResponse))
         {
@@ -756,7 +828,8 @@ public sealed class IngestTelemetryCommandHandler : IRequestHandler<IngestTeleme
                 var latestPending = pendingCommands.FirstOrDefault(c => c.Status == CommandStatus.Sent || c.Status == CommandStatus.Pending);
                 if (latestPending != null)
                 {
-                    latestPending.Confirm(cmdResponse);
+                    string safeRespJson = EnsureJsonDocumentString(cmdResponse);
+                    latestPending.Confirm(safeRespJson);
                     _commandRepository.Update(latestPending);
                     await _unitOfWork.SaveChangesAsync(cancellationToken);
 
@@ -870,8 +943,27 @@ public sealed class IngestTelemetryCommandHandler : IRequestHandler<IngestTeleme
         if (s.StartsWith("tcp-", StringComparison.Ordinal)) return s.Length <= 24 ? s : "tcp";
         return s switch
         {
-            "http" or "mqtt" or "real" or "tcp" or "simulated" or "simulator" or "worker" => s,
+            "http" or "mqtt" or "external_mqtt" or "real" or "tcp" or "simulated" or "simulator" or "worker" => s,
             _ => "other"
         };
+    }
+
+    internal static string EnsureJsonDocumentString(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return "{}";
+        }
+
+        string trimmed = raw.Trim();
+        try
+        {
+            using var _ = System.Text.Json.JsonDocument.Parse(trimmed);
+            return trimmed;
+        }
+        catch (System.Text.Json.JsonException)
+        {
+            return System.Text.Json.JsonSerializer.Serialize(new { text = trimmed });
+        }
     }
 }

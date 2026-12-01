@@ -262,7 +262,21 @@ public static class TelemetryAutoMapper
         if (normalizedKey is "imsi") { target.Imsi = val.GetString(); return; }
         if (normalizedKey is "iccid") { target.Iccid = val.GetString(); return; }
         if (normalizedKey is "card_id" or "cardid") { target.CardId = val.GetString(); return; }
-        if (normalizedKey is "alarm_code" or "alarm") { target.AlarmCode = val.GetString(); return; }
+        if (normalizedKey is "alarm_code" or "alarm" or "alarm_type" or "alarmtype")
+        {
+            string? alarmStr = val.ValueKind == JsonValueKind.String ? val.GetString() : null;
+            if (!string.IsNullOrWhiteSpace(alarmStr))
+            {
+                target.AlarmCode = alarmStr;
+                if (alarmStr.Equals("SOS", StringComparison.OrdinalIgnoreCase) ||
+                    alarmStr.Contains("sos", StringComparison.OrdinalIgnoreCase) ||
+                    alarmStr.Contains("panic", StringComparison.OrdinalIgnoreCase))
+                {
+                    target.Emergency = true;
+                }
+            }
+            return;
+        }
 
         // 2. GPS / Ubicación
         if (normalizedKey is "latitude" or "lat" or "latitud") { if (TryGetDouble(val, out var d)) target.Latitude = d; return; }
@@ -323,7 +337,18 @@ public static class TelemetryAutoMapper
         if (normalizedKey is "odometer" or "odometro" or "km") { if (TryGetDouble(val, out var d)) target.Odometer = d; return; }
         if (normalizedKey is "engine_hours" or "enginehours" or "horas") { if (TryGetDouble(val, out var d)) target.EngineHours = d; return; }
         if (normalizedKey is "fuel_level" or "fuellevel" or "combustible") { if (TryGetDouble(val, out var d)) target.FuelLevel = d; return; }
-        if (normalizedKey is "ignition" or "ignicion" or "contacto") { if (TryGetBool(val, out var b)) target.Ignition = b; return; }
+        if (normalizedKey is "ignition" or "ignicion" or "contacto" or "acc")
+        {
+            if (TryGetBool(val, out var b))
+            {
+                target.Ignition = b;
+                if (normalizedKey == "acc")
+                {
+                    target.AdditionalAttributes["acc"] = b ? "true" : "false";
+                }
+            }
+            return;
+        }
         if (normalizedKey is "emergency" or "panic" or "panico" or "sos") { if (TryGetBool(val, out var b)) target.Emergency = b; return; }
 
         // 8. Atributos o métricas genéricas no catalogadas

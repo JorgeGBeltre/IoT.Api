@@ -96,7 +96,7 @@ public sealed class EventQueryService : IEventQueryService
                     Severity: cmdSeverity,
                     Title: $"Comando: {c.CommandName}",
                     Message: $"Comando '{c.CommandName}' ({c.Status}) solicitado por {c.RequestedBy}{(string.IsNullOrEmpty(c.ErrorMessage) ? "" : $": {c.ErrorMessage}")}",
-                    DataJson: c.ResultJson ?? c.PayloadJson,
+                    DataJson: IoT.Protocols.Security.TelemetryRedaction.RedactPayload(c.ResultJson ?? c.PayloadJson),
                     TimestampUtc: time
                 ));
             }
@@ -117,16 +117,19 @@ public sealed class EventQueryService : IEventQueryService
                 auditQuery = auditQuery.Where(a => a.TimestampUtc <= toUtc.Value);
             }
 
-            // Si está acotado a un dispositivo, filtramos estrictamente por su ChipId o DeviceId
-            // (nunca por subcadena de Name, que permite nombres cortos como "a" y filtra AuditLogs ajenos).
+            // Si está acotado a un dispositivo, filtramos estrictamente por tokens delimitados de ChipId o el GUID exacto
+            // (nunca por subcadena libre como "A" o "10", que filtraría AuditLogs ajenos del tenant).
             string? targetIdToken = deviceId.HasValue ? deviceId.Value.ToString() : null;
             if (deviceId.HasValue)
             {
                 var targetDev = visibleDevices[deviceId.Value];
+                string parenChipToken = $"({targetDev.ChipId})";
+                string quotedChipToken = $"'{targetDev.ChipId}'";
                 auditQuery = auditQuery.Where(a =>
-                    a.Username == targetDev.ChipId ||
-                    a.Details.Contains(targetDev.ChipId) ||
-                    (targetIdToken != null && a.Details.Contains(targetIdToken)));
+                    (a.Action.StartsWith("Device") || a.Action.StartsWith("Alert") || a.Action.StartsWith("Firmware") || a.Action.StartsWith("Command")) &&
+                    (a.Username == targetDev.ChipId ||
+                     (targetDev.ChipId.Length >= 6 && (a.Details.Contains(parenChipToken) || a.Details.Contains(quotedChipToken))) ||
+                     (targetIdToken != null && a.Details.Contains(targetIdToken))));
             }
             else
             {
@@ -165,7 +168,7 @@ public sealed class EventQueryService : IEventQueryService
                     logSeverity = "warning";
                 }
 
-                // Identificar si corresponde a alguno de los dispositivos visibles
+                // Identificar si corresponde inequívocamente a alguno de los dispositivos visibles
                 Guid? matchedDeviceId = null;
                 string? matchedName = null;
                 string? matchedChipId = null;
@@ -180,9 +183,14 @@ public sealed class EventQueryService : IEventQueryService
                 {
                     foreach (var dev in visibleDevices.Values)
                     {
-                        if (a.Username == dev.ChipId ||
-                            a.Details.Contains(dev.ChipId) ||
-                            a.Details.Contains(dev.Id.ToString(), StringComparison.OrdinalIgnoreCase))
+                        bool exactDeviceMatch =
+                            string.Equals(a.Username, dev.ChipId, StringComparison.OrdinalIgnoreCase) ||
+                            a.Details.Contains(dev.Id.ToString(), StringComparison.OrdinalIgnoreCase) ||
+                            (dev.ChipId.Length >= 6 &&
+                             (a.Details.Contains($"({dev.ChipId})", StringComparison.OrdinalIgnoreCase) ||
+                              a.Details.Contains($"'{dev.ChipId}'", StringComparison.OrdinalIgnoreCase)));
+
+                        if (exactDeviceMatch)
                         {
                             matchedDeviceId = dev.Id;
                             matchedName = dev.Name;

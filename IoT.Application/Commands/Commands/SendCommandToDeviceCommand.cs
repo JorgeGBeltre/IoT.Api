@@ -53,12 +53,28 @@ public sealed class SendCommandToDeviceCommandHandler : IRequestHandler<SendComm
 
     public async Task<Result<Guid>> Handle(SendCommandToDeviceCommand request, CancellationToken cancellationToken)
     {
-        // 1. Idempotency Check (E5-01)
+        string trimmedCmdName = request.CommandName?.Trim() ?? string.Empty;
+        if (IsReservedManagementCommand(trimmedCmdName, request.PayloadJson))
+        {
+            return Result<Guid>.Failure(new Error(
+                "Command.ReservedManagementAction",
+                "Administrative Wi-Fi, timer schedule, and account unlink operations must use their dedicated device management endpoints."));
+        }
+
+        // 1. Idempotency Check (E5-01) — verify target DeviceId and CommandName match
         if (!string.IsNullOrWhiteSpace(request.ClientRequestId))
         {
             var existing = await _commandRepository.GetByClientRequestIdAsync(request.TenantId, request.ClientRequestId, cancellationToken);
             if (existing is not null)
             {
+                if (existing.DeviceId != request.DeviceId ||
+                    !string.Equals(existing.CommandName, trimmedCmdName, StringComparison.OrdinalIgnoreCase))
+                {
+                    return Result<Guid>.Failure(new Error(
+                        "Command.ClientRequestIdConflict",
+                        "The supplied ClientRequestId is already bound to a different device or command."));
+                }
+
                 _logger.LogInformation("Idempotent command dispatch detected for ClientRequestId {ClientRequestId}: returning existing command {CommandId} (Status: {Status})",
                     request.ClientRequestId, existing.Id, existing.Status);
                 return Result<Guid>.Success(existing.Id);
@@ -106,12 +122,17 @@ public sealed class SendCommandToDeviceCommandHandler : IRequestHandler<SendComm
             }
         }
 
-        // 4. Create Command entity
+        // 4. Create Command entity (redact secrets & ensure valid JSONB text before PostgreSQL persistence)
+        string? storedPayloadJson = request.PayloadJson is null
+            ? null
+            : Ingestion.Commands.IngestTelemetryCommandHandler.EnsureJsonDocumentString(
+                IoT.Protocols.Security.TelemetryRedaction.RedactPayload(request.PayloadJson));
+
         var commandResult = DeviceCommand.Create(
             request.TenantId,
             device.Id,
-            request.CommandName,
-            request.PayloadJson,
+            trimmedCmdName,
+            storedPayloadJson,
             request.RequestedBy,
             request.ClientRequestId);
 
@@ -130,13 +151,13 @@ public sealed class SendCommandToDeviceCommandHandler : IRequestHandler<SendComm
         {
             try
             {
-                bool tcpSent = await _tcpCommandGateway.SendCommandAsync(device.ChipId, request.CommandName, cancellationToken);
+                bool tcpSent = await _tcpCommandGateway.SendCommandAsync(device.ChipId, trimmedCmdName, cancellationToken);
                 if (tcpSent)
                 {
                     command.MarkAsSent();
                     Common.Observability.IoTMetrics.CommandsDispatchedCounter.Add(1,
                         new KeyValuePair<string, object?>("transport", "tcp"),
-                        new KeyValuePair<string, object?>("command", NormalizeCommandForMetrics(request.CommandName)));
+                        new KeyValuePair<string, object?>("command", NormalizeCommandForMetrics(trimmedCmdName)));
 
                     await _unitOfWork.SaveChangesAsync(cancellationToken);
                     return Result<Guid>.Success(command.Id);
@@ -161,7 +182,7 @@ public sealed class SendCommandToDeviceCommandHandler : IRequestHandler<SendComm
             command_id = command.Id,
             client_request_id = request.ClientRequestId,
             deviceId = device.ChipId,
-            command = request.CommandName,
+            command = trimmedCmdName,
             payload = request.PayloadJson,
             sequence,
             response_topic = responseTopic,
@@ -180,7 +201,7 @@ public sealed class SendCommandToDeviceCommandHandler : IRequestHandler<SendComm
         // descarta cualquier otra cosa. Para relés/switches (commands/{chipId}), envolvemos el token
         // canónico ("switch1:off", "all:on", etc.) en un sobre JSON estructurado con commandId,
         // desiredState y sequence monótona para garantizar idempotencia y rechazo de comandos viejos.
-        string? profilePayload = _topicRoutingService?.BuildCommandPayload(device.Model, request.CommandName, request.PayloadJson);
+        string? profilePayload = _topicRoutingService?.BuildCommandPayload(device.Model, trimmedCmdName, request.PayloadJson);
         string serializedEnvelope;
         if (profilePayload is null)
         {
@@ -195,7 +216,7 @@ public sealed class SendCommandToDeviceCommandHandler : IRequestHandler<SendComm
             serializedEnvelope = BuildStructuredSwitchEnvelope(
                 command.Id,
                 device.ChipId,
-                request.CommandName,
+                trimmedCmdName,
                 profilePayload,
                 sequence,
                 responseTopic,
@@ -242,6 +263,43 @@ public sealed class SendCommandToDeviceCommandHandler : IRequestHandler<SendComm
 
         await _unitOfWork.SaveChangesAsync(cancellationToken);
         return Result<Guid>.Success(command.Id);
+    }
+
+    private static bool IsReservedManagementCommand(string commandName, string? payloadJson)
+    {
+        if (commandName.Equals("set_wifi", StringComparison.OrdinalIgnoreCase) ||
+            commandName.Equals("set_timers", StringComparison.OrdinalIgnoreCase) ||
+            commandName.Equals("timers", StringComparison.OrdinalIgnoreCase) ||
+            commandName.Equals("unlink_account", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (!string.IsNullOrWhiteSpace(payloadJson) && payloadJson.TrimStart().StartsWith('{'))
+        {
+            try
+            {
+                using var doc = JsonDocument.Parse(payloadJson);
+                if (doc.RootElement.ValueKind == JsonValueKind.Object &&
+                    doc.RootElement.TryGetProperty("action", out var actProp) &&
+                    actProp.ValueKind == JsonValueKind.String)
+                {
+                    var act = actProp.GetString();
+                    if (string.Equals(act, "set_wifi", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(act, "set_timers", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(act, "unlink_account", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return true;
+                    }
+                }
+            }
+            catch (JsonException)
+            {
+                // Non-JSON payload handled downstream
+            }
+        }
+
+        return false;
     }
 
     private static string NormalizeCommandForMetrics(string? commandName)

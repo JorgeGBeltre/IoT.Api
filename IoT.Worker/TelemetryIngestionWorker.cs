@@ -45,6 +45,12 @@ public sealed class TelemetryIngestionWorker : BackgroundService
         {
             try
             {
+                if (e.ApplicationMessage.Payload.Length > 262_144)
+                {
+                    _logger.LogWarning("External MQTT payload on topic '{Topic}' exceeds 256 KiB and was discarded.", e.ApplicationMessage.Topic);
+                    return;
+                }
+
                 string topic = e.ApplicationMessage.Topic;
                 string payload = e.ApplicationMessage.Payload.Length > 0
                     ? Encoding.UTF8.GetString(e.ApplicationMessage.Payload)
@@ -52,12 +58,23 @@ public sealed class TelemetryIngestionWorker : BackgroundService
 
                 _logger.LogDebug("Received MQTT message on topic: {Topic}", topic);
 
+                Guid? boundTenantId = Guid.TryParse(_configuration["ExternalMqttBroker:BoundTenantId"] ?? _configuration["Mqtt:BoundTenantId"], out var parsedTid)
+                    ? parsedTid
+                    : null;
+                bool trustExternalBrokerAcls = _configuration.GetValue<bool>("ExternalMqttBroker:TrustBrokerAcls", false);
+
                 using var scope = _scopeFactory.CreateScope();
                 var mediator = scope.ServiceProvider.GetRequiredService<IMediator>();
 
-                // E5-01: Check if message is a command response/ACK
+                // E5-01: Check if message is a command response/ACK (only honored on external broker when per-client ACL trust is explicitly confirmed)
                 if (IsCommandAckTopic(topic))
                 {
+                    if (!trustExternalBrokerAcls)
+                    {
+                        _logger.LogWarning("External MQTT command ACK on topic '{Topic}' ignored because ExternalMqttBroker:TrustBrokerAcls=false.", topic);
+                        return;
+                    }
+
                     var ackCommand = ParseCommandAck(topic, payload, e.ApplicationMessage);
                     if (ackCommand is not null)
                     {
@@ -70,7 +87,15 @@ public sealed class TelemetryIngestionWorker : BackgroundService
                     }
                 }
 
-                var result = await mediator.Send(new IngestTelemetryCommand(topic, payload), stoppingToken);
+                string? trustedDeviceId = trustExternalBrokerAcls ? ExtractDeviceIdentifierFromTelemetryTopic(topic) : null;
+                var result = await mediator.Send(
+                    new IngestTelemetryCommand(
+                        topic,
+                        payload,
+                        Source: "external_mqtt",
+                        TransportDeviceIdentifier: trustedDeviceId,
+                        CredentialTenantId: boundTenantId),
+                    stoppingToken);
                 if (result.IsFailure)
                 {
                     _logger.LogWarning("Ingestion failed for topic {Topic}: {Error}", topic, result.Error.Message);
@@ -258,6 +283,28 @@ public sealed class TelemetryIngestionWorker : BackgroundService
 
         if (parts.Length >= 4 && parts[1].Equals("cmd", StringComparison.OrdinalIgnoreCase) &&
             parts[3].Equals("ack", StringComparison.OrdinalIgnoreCase))
+        {
+            return parts[2];
+        }
+
+        return null;
+    }
+
+    private static string? ExtractDeviceIdentifierFromTelemetryTopic(string topic)
+    {
+        if (string.IsNullOrWhiteSpace(topic)) return null;
+        var parts = topic.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length >= 2 &&
+            (parts[0].Equals("devices", StringComparison.OrdinalIgnoreCase) ||
+             parts[0].Equals("telemetry", StringComparison.OrdinalIgnoreCase) ||
+             parts[0].Equals("status", StringComparison.OrdinalIgnoreCase) ||
+             parts[0].Equals("event", StringComparison.OrdinalIgnoreCase) ||
+             parts[0].Equals("events", StringComparison.OrdinalIgnoreCase)))
+        {
+            return parts[1];
+        }
+
+        if (parts.Length >= 3 && parts[0].Equals("glp", StringComparison.OrdinalIgnoreCase))
         {
             return parts[2];
         }

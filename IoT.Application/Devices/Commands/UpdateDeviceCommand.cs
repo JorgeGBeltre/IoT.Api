@@ -86,6 +86,17 @@ public sealed class UpdateDeviceCommandHandler : IRequestHandler<UpdateDeviceCom
 
         if (!string.IsNullOrWhiteSpace(request.Model) || !string.IsNullOrWhiteSpace(request.Manufacturer))
         {
+            // Prevent cross-family Model reassignment on already-provisioned/active hardware that has communicated
+            // (stops DeviceManage operators from re-labeling a Relay as a GPS/GLP model to trigger cross-model OTA flashing).
+            if (!string.IsNullOrWhiteSpace(request.Model) &&
+                !string.IsNullOrWhiteSpace(device.Model) &&
+                device.LastCommunicationAt.HasValue &&
+                !AreCompatibleHardwareFamilies(device.Model, request.Model))
+            {
+                return Result<DeviceDto>.Failure(
+                    new Error("Device.IncompatibleModelChange", $"No se permite cambiar la familia de hardware de un dispositivo activo ('{device.Model}' -> '{request.Model}')."));
+            }
+
             device.UpdateHardwareInfo(request.Model, request.Manufacturer);
         }
 
@@ -254,6 +265,33 @@ public sealed class UpdateDeviceCommandHandler : IRequestHandler<UpdateDeviceCom
             projected.FwName);
 
         return Result<DeviceDto>.Success(dto);
+    }
+
+    private static bool AreCompatibleHardwareFamilies(string currentModel, string requestedModel)
+    {
+        if (string.Equals(currentModel.Trim(), requestedModel.Trim(), StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        string currentFamily = ClassifyHardwareFamily(currentModel);
+        string requestedFamily = ClassifyHardwareFamily(requestedModel);
+        if (currentFamily == "generic" || requestedFamily == "generic")
+            return true;
+
+        return currentFamily == requestedFamily;
+    }
+
+    private static string ClassifyHardwareFamily(string model)
+    {
+        var m = model.Trim().ToLowerInvariant();
+        if (m.Contains("relay") || m.Contains("switch") || m.Contains("vesis-sw") || m.Contains("plug"))
+            return "switch";
+        if (m.Contains("glp") || m.Contains("pressure") || m.Contains("tank"))
+            return "glp";
+        if (m.Contains("toour") || m.Contains("fligo") || m.Contains("ticket") || m.Contains("validator"))
+            return "validator";
+        if (m.Contains("gps") || m.Contains("gt06") || m.Contains("gv50") || m.Contains("coban") || m.Contains("mictrack") || m.Contains("tracker"))
+            return "gps";
+        return "generic";
     }
 }
 

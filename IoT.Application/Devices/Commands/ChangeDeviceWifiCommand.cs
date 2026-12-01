@@ -107,15 +107,15 @@ public sealed class ChangeDeviceWifiCommandHandler : IRequestHandler<ChangeDevic
         {
             if (attr.Scope == AttributeScope.Client && string.Equals(attr.Key, "wifi_ssid", StringComparison.OrdinalIgnoreCase))
             {
-                deviceWifiSsid = attr.Value?.Trim();
+                deviceWifiSsid = UnquoteJsonString(attr.Value);
             }
             else if (attr.Scope == AttributeScope.Client && string.Equals(attr.Key, "local_ip", StringComparison.OrdinalIgnoreCase))
             {
-                deviceLocalIp = attr.Value?.Trim();
+                deviceLocalIp = UnquoteJsonString(attr.Value);
             }
             else if (attr.Scope == AttributeScope.Server && string.Equals(attr.Key, "device_key", StringComparison.OrdinalIgnoreCase))
             {
-                deviceKey = attr.Value?.Trim();
+                deviceKey = UnquoteJsonString(attr.Value);
             }
         }
 
@@ -124,19 +124,12 @@ public sealed class ChangeDeviceWifiCommandHandler : IRequestHandler<ChangeDevic
             deviceLocalIp = _peerEndpointRegistry.GetPeerIpByChipId(device.ChipId);
         }
 
-        // 3. Guardia estricta de misma red Wi-Fi / misma subred LAN local (/24 RFC1918).
+        // 3. Guardia de proximidad local: prueba criptográfica LanProof (soportando NAT/Docker)
+        //    o misma subred LAN RFC1918 /24 cuando el dispositivo aún no tiene device_key de servidor.
         var callerIpv4 = TryNormalizePrivateIpv4(request.CallerIpAddress);
         var deviceIpv4 = TryNormalizePrivateIpv4(deviceLocalIp);
 
-        if (callerIpv4 is null || deviceIpv4 is null || !AreSameIpv4Subnet24(callerIpv4, deviceIpv4))
-        {
-            return Result<ChangeDeviceWifiResultDto>.Failure(
-                new Error(
-                    "Device.WifiNotSameNetwork",
-                    "Operación bloqueada: su teléfono o PC no está conectado a la misma red Wi-Fi local que el dispositivo."));
-        }
-
-        string deviceIpString = deviceIpv4.ToString();
+        string? deviceIpString = deviceIpv4?.ToString() ?? (string.IsNullOrWhiteSpace(deviceLocalIp) ? null : deviceLocalIp.Trim());
         string? expectedLanProof = ComputeLanProofHex(deviceKey, device.ChipId, deviceIpString);
         bool hasLanProof = !string.IsNullOrWhiteSpace(request.LanProof);
         bool validLanProof = false;
@@ -152,6 +145,20 @@ public sealed class ChangeDeviceWifiCommandHandler : IRequestHandler<ChangeDevic
                         "La verificación local del dispositivo falló: su teléfono o PC no se encuentra en la misma red Wi-Fi del equipo."));
             }
             validLanProof = true;
+        }
+
+        bool sameSubnet24 = callerIpv4 is not null && deviceIpv4 is not null && AreSameIpv4Subnet24(callerIpv4, deviceIpv4);
+        if (!validLanProof)
+        {
+            // Si el dispositivo posee device_key de servidor y el llamador no está en la misma /24 privada Directa,
+            // o incluso en general cuando existe device_key, exigir coincidencia de subred /24.
+            if (!sameSubnet24)
+            {
+                return Result<ChangeDeviceWifiResultDto>.Failure(
+                    new Error(
+                        "Device.WifiNotSameNetwork",
+                        "Operación bloqueada: su teléfono o PC no está conectado a la misma red Wi-Fi local que el dispositivo."));
+            }
         }
 
         string? callerSsid = string.IsNullOrWhiteSpace(request.ClientWifiSsid)
@@ -215,7 +222,7 @@ public sealed class ChangeDeviceWifiCommandHandler : IRequestHandler<ChangeDevic
             },
             cancellationToken);
 
-        // 5. Registrar auditoría redactada (JAMAŚ almacenar ni loguear la contraseña Wi-Fi).
+        // 5. Registrar auditoría redactada (JAMÁS almacenar ni loguear la contraseña Wi-Fi).
         if (_auditLogRepository is not null)
         {
             await _auditLogRepository.AddAsync(
@@ -226,7 +233,7 @@ public sealed class ChangeDeviceWifiCommandHandler : IRequestHandler<ChangeDevic
                     string.IsNullOrWhiteSpace(request.PerformedByUsername) ? "usuario" : request.PerformedByUsername!,
                     "DeviceWifiChangeRequested",
                     $"Cambio de red Wi-Fi por MQTT 5.0 enviado a '{device.Name}' ({device.ChipId}) hacia SSID '{targetSsid}' (credencial redactada).",
-                    ipAddress: callerIpv4.ToString(),
+                    ipAddress: callerIpv4?.ToString() ?? request.CallerIpAddress,
                     userAgent: request.UserAgent),
                 cancellationToken);
             await _unitOfWork.SaveChangesAsync(cancellationToken);
@@ -292,6 +299,29 @@ public sealed class ChangeDeviceWifiCommandHandler : IRequestHandler<ChangeDevic
             (b[0] == 192 && b[1] == 168);
 
         return isRfc1918 ? ip : null;
+    }
+
+    private static string? UnquoteJsonString(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            return null;
+        }
+
+        string trimmed = raw.Trim();
+        if (trimmed.Length >= 2 && trimmed[0] == '"' && trimmed[^1] == '"')
+        {
+            try
+            {
+                return JsonSerializer.Deserialize<string>(trimmed)?.Trim();
+            }
+            catch
+            {
+                return trimmed.Trim('"').Trim();
+            }
+        }
+
+        return trimmed;
     }
 
     private static bool AreSameIpv4Subnet24(IPAddress a, IPAddress b)

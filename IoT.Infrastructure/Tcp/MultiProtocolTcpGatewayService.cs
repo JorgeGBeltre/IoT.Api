@@ -329,6 +329,23 @@ public sealed class MultiProtocolTcpGatewayService : BackgroundService, ITcpComm
                     _logger.LogWarning("Conexión TCP {Family} rechazada (IMEI {Imei}): el dispositivo requiere transporte MQTT autenticado por ApiKey.", handler.Family, outcome.SessionImei);
                     return;
                 }
+
+                // Verify that the provisioned device model belongs to this TCP listener's protocol family
+                if (!string.IsNullOrWhiteSpace(device.Model))
+                {
+                    var routing = scope.ServiceProvider.GetService<IoT.Protocols.Routing.ITopicRoutingService>();
+                    var profile = routing?.ResolveProfile(device.Model);
+                    if (profile is not null &&
+                        (string.IsNullOrWhiteSpace(profile.TcpFamily) ||
+                         !string.Equals(profile.TcpFamily, handler.Family, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        session.Rejected = true;
+                        _logger.LogWarning(
+                            "Conexión TCP {Family} rechazada (IMEI {Imei}): el modelo '{Model}' requiere perfil '{Profile}' (TcpFamily='{ExpectedFamily}').",
+                            handler.Family, outcome.SessionImei, device.Model, profile.ProfileId, profile.TcpFamily ?? "MQTT/HTTP");
+                        return;
+                    }
+                }
                 session.Imei = outcome.SessionImei;
                 session.TenantId = device.TenantId;
                 session.DeviceId = device.Id;

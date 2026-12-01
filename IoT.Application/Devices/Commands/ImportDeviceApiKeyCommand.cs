@@ -30,17 +30,20 @@ public sealed class ImportDeviceApiKeyCommandHandler : IRequestHandler<ImportDev
     private readonly IDeviceApiKeyService _apiKeyService;
     private readonly IUnitOfWork _unitOfWork;
     private readonly IMqttSessionRevoker? _sessionRevoker;
+    private readonly ITcpCommandGateway? _tcpCommandGateway;
 
     public ImportDeviceApiKeyCommandHandler(
         IDeviceRepository deviceRepository,
         IDeviceApiKeyService apiKeyService,
         IUnitOfWork unitOfWork,
-        IMqttSessionRevoker? sessionRevoker = null)
+        IMqttSessionRevoker? sessionRevoker = null,
+        ITcpCommandGateway? tcpCommandGateway = null)
     {
         _deviceRepository = deviceRepository;
         _apiKeyService = apiKeyService;
         _unitOfWork = unitOfWork;
         _sessionRevoker = sessionRevoker;
+        _tcpCommandGateway = tcpCommandGateway;
     }
 
     public async Task<Result<string>> Handle(ImportDeviceApiKeyCommand request, CancellationToken cancellationToken)
@@ -76,6 +79,8 @@ public sealed class ImportDeviceApiKeyCommandHandler : IRequestHandler<ImportDev
             await _sessionRevoker.RevokeSessionAsync(
                 device.ChipId, "se importó una ApiKey MQTT conocida para el dispositivo", cancellationToken);
         }
+
+        _tcpCommandGateway?.DisconnectSession(device.ChipId);
 
         return Result<string>.Success(fingerprint);
     }

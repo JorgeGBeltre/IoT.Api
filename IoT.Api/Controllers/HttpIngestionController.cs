@@ -53,7 +53,11 @@ public sealed class HttpIngestionController : ControllerBase
         _apiKeyService = apiKeyService;
     }
 
+    private const long MaxHttpIngestBytes = 262_144; // 256 KiB
+
     [HttpPost("ingest")]
+    [RequestSizeLimit(MaxHttpIngestBytes)]
+    [Consumes("application/json", "application/*+json")]
     [ProducesResponseType(StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
     [ProducesResponseType(StatusCodes.Status401Unauthorized)]
@@ -64,6 +68,10 @@ public sealed class HttpIngestionController : ControllerBase
     {
         string topicOrRoute = string.IsNullOrWhiteSpace(topic) ? "telemetry" : topic;
         string rawPayload = payload.GetRawText();
+        if (rawPayload.Length > MaxHttpIngestBytes)
+        {
+            return StatusCode(StatusCodes.Status413PayloadTooLarge, new { error = "Telemetry payload exceeds maximum size (256 KiB)." });
+        }
 
         bool requireKey = _configuration.GetValue<bool>("HttpIngestion:RequireDeviceKey", false);
         string? providedKey = ExtractProvidedDeviceKey();
@@ -97,7 +105,48 @@ public sealed class HttpIngestionController : ControllerBase
         return Ok(new { status = "Ingested", route = topicOrRoute, timestamp = DateTime.UtcNow });
     }
 
+    [HttpPost("ingest")]
+    [RequestSizeLimit(MaxHttpIngestBytes)]
+    [Consumes("application/x-www-form-urlencoded", "text/plain", "text/csv")]
+    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
+    public async Task<IActionResult> IngestRawHttpTelemetry(
+        [FromQuery] string? topic,
+        CancellationToken cancellationToken)
+    {
+        using var reader = new StreamReader(Request.Body, System.Text.Encoding.UTF8, detectEncodingFromByteOrderMarks: false, bufferSize: 4096, leaveOpen: true);
+        string rawPayload = await reader.ReadToEndAsync(cancellationToken);
+        if (string.IsNullOrWhiteSpace(rawPayload) || rawPayload.Length > MaxHttpIngestBytes)
+        {
+            return BadRequest(new { error = "Invalid or oversized HTTP telemetry payload." });
+        }
+
+        string topicOrRoute = string.IsNullOrWhiteSpace(topic) ? "http/telemetry" : topic;
+        bool requireKey = _configuration.GetValue<bool>("HttpIngestion:RequireDeviceKey", false);
+        string? providedKey = ExtractProvidedDeviceKey();
+
+        var command = new IngestTelemetryCommand(
+            topicOrRoute,
+            rawPayload,
+            Source: "http",
+            TransportProtocol: "HTTP",
+            EnforceHttpDeviceAuth: _apiKeyService is not null,
+            RequireHttpDeviceKey: requireKey,
+            ProvidedDeviceKey: providedKey);
+        var result = await _mediator.Send(command, cancellationToken);
+        if (result.IsFailure)
+        {
+            return string.Equals(result.Error.Code, "Ingestion.UnauthorizedDeviceKey", StringComparison.Ordinal)
+                ? Unauthorized(new { error = result.Error.Message })
+                : BadRequest(new { error = result.Error.Message, code = result.Error.Code });
+        }
+
+        return Ok(new { status = "Ingested", route = topicOrRoute, timestamp = DateTime.UtcNow });
+    }
+
     [HttpPost("webhook/{source}")]
+    [RequestSizeLimit(MaxHttpIngestBytes)]
     [ProducesResponseType(StatusCodes.Status200OK)]
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
     [ProducesResponseType(StatusCodes.Status401Unauthorized)]
@@ -290,7 +339,7 @@ public sealed class HttpIngestionController : ControllerBase
             }
         }
 
-        var command = _httpTransport.PollNextCommand(chipId);
+        var command = _httpTransport.PollNextCommand(device.ChipId);
         if (command == null)
         {
             return NoContent();

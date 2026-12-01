@@ -188,6 +188,7 @@ public sealed class AuthController : ControllerBase
             return BadRequest(new ProblemDetails { Title = "Error de cambio de contraseña", Detail = result.Error.Message });
         }
 
+        AppendSessionCookies(result.Value);
         return Ok(result.Value);
     }
 

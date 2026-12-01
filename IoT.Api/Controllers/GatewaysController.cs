@@ -1,4 +1,5 @@
 using IoT.Api.Common;
+using IoT.Application.Common.Interfaces;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 
@@ -29,10 +30,14 @@ namespace IoT.Api.Controllers;
 public sealed class GatewaysController : ControllerBase
 {
     private readonly IConfiguration _configuration;
+    private readonly IMqttConnectionInfoProvider? _connectionInfo;
 
-    public GatewaysController(IConfiguration configuration)
+    public GatewaysController(
+        IConfiguration configuration,
+        IMqttConnectionInfoProvider? connectionInfo = null)
     {
         _configuration = configuration;
+        _connectionInfo = connectionInfo;
     }
 
     public sealed record TcpListenerDto(string Protocol, int Port);
@@ -74,12 +79,23 @@ public sealed class GatewaysController : ControllerBase
 
         // Host público por el que los dispositivos alcanzan la plataforma. Es el mismo que
         // se muestra en las credenciales MQTT del dispositivo.
-        string host = _configuration["MqttBroker:PublicHost"] ?? Request.Host.Host;
+        string host = _connectionInfo?.PublicHost
+            ?? _configuration["MqttBroker:PublicHost"]
+            ?? Request?.Host.Host
+            ?? "localhost";
+
+        bool tlsEnabled = _connectionInfo?.Tls
+            ?? (bool.TryParse(_configuration["MqttBroker:Tls"], out var tls) && tls);
+
+        int resolvedMqttPort = _connectionInfo?.Port
+            ?? (tlsEnabled
+                ? (int.TryParse(_configuration["MqttBroker:TlsPort"], out var tlsPort) ? tlsPort : 8883)
+                : (int.TryParse(_configuration["MqttBroker:Port"], out var mqttPort) ? mqttPort : 1883));
 
         var mqtt = new MqttEndpointDto(
             Host: host,
-            Port: int.TryParse(_configuration["MqttBroker:Port"], out var mqttPort) ? mqttPort : 1883,
-            Tls: bool.TryParse(_configuration["MqttBroker:Tls"], out var tls) && tls,
+            Port: resolvedMqttPort,
+            Tls: tlsEnabled,
             RequiresApiKey: !(bool.TryParse(_configuration["MqttBroker:AllowAnonymous"], out var anon) && anon));
 
         return Ok(new GatewayEndpointsDto(host, tcpEnabled, listeners, mqtt));

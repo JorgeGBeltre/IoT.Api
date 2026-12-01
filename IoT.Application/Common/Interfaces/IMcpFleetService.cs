@@ -11,4 +11,5 @@ public interface IMcpFleetService
     Task<object?> GetDeviceTelemetryAsync(Guid tenantId, string deviceIdOrChipId, CancellationToken cancellationToken = default);
     Task<object> GetDeviceEventsAsync(Guid tenantId, Guid? deviceId = null, int limit = 20, CancellationToken cancellationToken = default);
     Task<Result<Guid>> SendDeviceCommandAsync(Guid tenantId, Guid deviceId, string commandName, string? payloadJson = null, CancellationToken cancellationToken = default);
+    void SetCurrentActor(string? actor) { }
 }

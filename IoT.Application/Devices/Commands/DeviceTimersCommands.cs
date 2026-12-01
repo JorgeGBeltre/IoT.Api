@@ -262,6 +262,35 @@ public sealed class UpsertDeviceTimersCommandHandler : IRequestHandler<UpsertDev
             new DeviceTimersResultDto(device.Id, normalized, deliveredViaMqtt, attr.LastUpdatedAt));
     }
 
+    internal static Result<List<DeviceTimerItemDto>> ValidateAndNormalizeList(
+        IReadOnlyList<DeviceTimerItemDto>? incoming)
+    {
+        var items = incoming ?? Array.Empty<DeviceTimerItemDto>();
+        if (items.Count > DeviceTimersJsonSettings.MaxTimersPerDevice)
+        {
+            return Result<List<DeviceTimerItemDto>>.Failure(
+                new Error(
+                    "Device.TimersLimitExceeded",
+                    $"Cada dispositivo admite un máximo de {DeviceTimersJsonSettings.MaxTimersPerDevice} temporizadores configurados."));
+        }
+
+        var normalized = new List<DeviceTimerItemDto>(items.Count);
+        var usedIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        long nowEpoch = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+
+        for (int index = 0; index < items.Count; index++)
+        {
+            var validationRes = ValidateAndNormalize(items[index], index + 1, nowEpoch, usedIds);
+            if (validationRes.IsFailure)
+            {
+                return Result<List<DeviceTimerItemDto>>.Failure(validationRes.Error);
+            }
+            normalized.Add(validationRes.Value);
+        }
+
+        return Result<List<DeviceTimerItemDto>>.Success(normalized);
+    }
+
     private static Result<DeviceTimerItemDto> ValidateAndNormalize(
         DeviceTimerItemDto item,
         int ordinal,

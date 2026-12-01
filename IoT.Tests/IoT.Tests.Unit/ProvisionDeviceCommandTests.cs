@@ -319,13 +319,14 @@ public sealed class ProvisionDeviceCommandTests
         badRes.IsFailure.Should().BeTrue();
         badRes.Error.Code.Should().Be("Device.InvalidClaimSecret");
 
-        // 2. Token correcto -> reclamado con rotación de ApiKey
+        // 2. Token correcto -> reclamado con rotación de ApiKey y rotación one-time de bind_token
         var okRes = await claimHandler.Handle(
             new ClaimDeviceCommand(T1, Chip, "bt_secret_9999"),
             CancellationToken.None);
         okRes.IsSuccess.Should().BeTrue();
         okRes.Value.Credentials.MqttUsername.Should().Be("iotk_PLAINTEXT");
-        okRes.Value.BindToken.Should().Be("bt_secret_9999");
+        okRes.Value.BindToken.Should().NotBeNullOrWhiteSpace().And.NotBe("bt_secret_9999");
+        attrs.Verify(a => a.UpsertAsync(T1, existing.Id, AttributeScope.Server, "bind_token", okRes.Value.BindToken!, It.IsAny<CancellationToken>()), Times.Once);
     }
 
     [Theory]

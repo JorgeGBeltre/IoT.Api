@@ -178,6 +178,20 @@ public sealed class OtpRepository : IOtpRepository
             .OrderByDescending(t => t.CreatedAt)
             .FirstOrDefaultAsync(cancellationToken);
     }
+
+    public async Task RevokeActiveResetTokensAsync(Guid tenantId, Guid userId, CancellationToken cancellationToken = default)
+    {
+        using var _ = IoT.Application.Common.Interfaces.TenantContextExtensions.BeginSystemOperationIfPresent(_tenantContext);
+        var activeTokens = await _context.PasswordResetTokens
+            .IgnoreQueryFilters()
+            .Where(t => t.TenantId == tenantId && t.UserId == userId && !t.IsUsed && t.ExpirationUtc > DateTime.UtcNow)
+            .ToListAsync(cancellationToken);
+
+        foreach (var token in activeTokens)
+        {
+            token.Revoke();
+        }
+    }
 }
 
 public sealed class AuditLogRepository : IAuditLogRepository

@@ -278,14 +278,26 @@ public sealed class FirmwareOtaService : IFirmwareOtaService
         // Buscar registro existente para actualizar o crear nuevo
         var existing = await _firmwareRepository.GetByVersionAsync(tenantId, normalizedVersion, cancellationToken);
         FirmwareVersionRecord record;
+        string? previousSrcToDeleteAfterCommit = null;
 
         if (existing != null)
         {
-            // Re-subida de una versión existente: hay que APUNTAR AL BINARIO NUEVO. Antes
-            // sólo se re-activaba el registro, así que la flota seguía recibiendo el archivo
-            // viejo mientras la API respondía con la versión nueva, y el recién subido
-            // quedaba huérfano en disco.
-            string? previousSrc = existing.ReplaceBinary(
+            var inProgressDevices = (await _deviceRepository.GetDevicesWithOtaInProgressAsync(cancellationToken))
+                .Where(d => d.TenantId == tenantId &&
+                            string.Equals(
+                                d.OtaTargetVersion?.Trim().TrimStart('v', 'V'),
+                                normalizedVersion.TrimStart('v', 'V'),
+                                StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            if (inProgressDevices.Count > 0)
+            {
+                try { if (File.Exists(absoluteFilePath)) File.Delete(absoluteFilePath); } catch (IOException) { }
+                return Result<FirmwareVersionRecordDto>.Failure(
+                    new Error("Firmware.InUse", $"No se puede reemplazar el binario '{normalizedVersion}' mientras {inProgressDevices.Count} dispositivo(s) tienen una transferencia OTA activa."));
+            }
+
+            // Re-subida de una versión existente: apuntar al binario nuevo y borrar el anterior SÓLO tras SaveChangesAsync.
+            previousSrcToDeleteAfterCommit = existing.ReplaceBinary(
                 src: relativeFilePath,
                 fileSizeBytes: fileSizeBytes,
                 sha256: sha256,
@@ -297,28 +309,6 @@ public sealed class FirmwareOtaService : IFirmwareOtaService
 
             _firmwareRepository.Update(existing);
             record = existing;
-
-            // El binario anterior ya no lo referencia nadie: se elimina para no acumular
-            // imágenes muertas en el almacén. Se vuelve a validar la contención por si la
-            // fila venía de antes de esa comprobación.
-            if (previousSrc is not null &&
-                FirmwareStorage.TryResolveWithinTenant(tenantId, previousSrc, out var previousAbsolute) &&
-                File.Exists(previousAbsolute))
-            {
-                try
-                {
-                    File.Delete(previousAbsolute);
-                    _logger.LogInformation(
-                        "Firmware {Version} del tenant {TenantId} reemplazado; se eliminó el binario anterior.",
-                        normalizedVersion, tenantId);
-                }
-                catch (IOException ex)
-                {
-                    // No es motivo para fallar la subida: el registro ya apunta al nuevo.
-                    _logger.LogWarning(ex,
-                        "No se pudo eliminar el binario anterior de {Version}: {Src}", normalizedVersion, previousSrc);
-                }
-            }
         }
         else
         {
@@ -342,6 +332,25 @@ public sealed class FirmwareOtaService : IFirmwareOtaService
         }
 
             await _unitOfWork.SaveChangesAsync(cancellationToken);
+
+            if (previousSrcToDeleteAfterCommit is not null &&
+                !string.Equals(previousSrcToDeleteAfterCommit, relativeFilePath, StringComparison.OrdinalIgnoreCase) &&
+                FirmwareStorage.TryResolveWithinTenant(tenantId, previousSrcToDeleteAfterCommit, out var previousAbsolute) &&
+                File.Exists(previousAbsolute))
+            {
+                try
+                {
+                    File.Delete(previousAbsolute);
+                    _logger.LogInformation(
+                        "Firmware {Version} del tenant {TenantId} reemplazado; se eliminó el binario anterior.",
+                        normalizedVersion, tenantId);
+                }
+                catch (IOException ex)
+                {
+                    _logger.LogWarning(ex,
+                        "No se pudo eliminar el binario anterior de {Version}: {Src}", normalizedVersion, previousSrcToDeleteAfterCommit);
+                }
+            }
 
             _logger.LogInformation(
                 "Firmware {Version} subido exitosamente para tenant {TenantId}. Tamaño: {Bytes} bytes, Chunks: {Chunks}",
@@ -367,25 +376,39 @@ public sealed class FirmwareOtaService : IFirmwareOtaService
         }
     }
 
-    public async Task<Result> StartDeviceOtaAsync(
+    public Task<Result> StartDeviceOtaAsync(
         Guid tenantId,
         Guid deviceId,
         string version,
         string? actor = null,
+        CancellationToken cancellationToken = default) =>
+        StartDeviceOtaAsync(tenantId, deviceId, version, actor, null, null, cancellationToken);
+
+    public async Task<Result> StartDeviceOtaAsync(
+        Guid tenantId,
+        Guid deviceId,
+        string version,
+        string? actor,
+        int? chunkSizeBytes,
+        int? chunkDelayMs,
         CancellationToken cancellationToken = default)
     {
         var device = await _deviceRepository.GetByIdAsync(deviceId, cancellationToken);
         if (device == null || device.TenantId != tenantId)
             return Result.Failure(new Error("Device.NotFound", "Dispositivo no encontrado."));
 
+        if (device.AdminStatus != Domain.Enums.DeviceAdminStatus.Active)
+            return Result.Failure(new Error("Device.Suspended", "El dispositivo no está activo y no puede recibir actualizaciones OTA."));
+
         if (!FirmwareStorage.TryNormalizeVersion(version, out string normalizedVersion))
             return Result.Failure(new Error("Firmware.InvalidVersion", "Versión de firmware inválida."));
 
         var firmware = await _firmwareRepository.GetByVersionAsync(tenantId, normalizedVersion, cancellationToken);
-        if (firmware == null)
-            return Result.Failure(new Error("Firmware.NotFound", $"Versión de firmware '{normalizedVersion}' no encontrada."));
+        if (firmware == null || !firmware.IsActive)
+            return Result.Failure(new Error("Firmware.NotFound", $"Versión de firmware activa '{normalizedVersion}' no encontrada."));
 
-        if (!IsModelAndHardwareCompatible(device.Model, null, firmware.TargetModel))
+        string? deviceHardware = await ResolveDeviceHardwareVersionAsync(device.Id, cancellationToken);
+        if (!IsModelAndHardwareCompatible(device.Model, deviceHardware, firmware.TargetModel))
         {
             return Result.Failure(new Error(
                 "Firmware.IncompatibleModel",
@@ -440,8 +463,16 @@ public sealed class FirmwareOtaService : IFirmwareOtaService
         // start-ota que dispara el upload) ya la tomó, ésta no afecta ninguna fila y se
         // rechaza SIN lanzar una segunda bomba sobre el mismo tópico (MEDIUM-6/LOW-1/LOW-4).
         // El guard de los 15 minutos es ahora la CONDICIÓN del propio UPDATE.
+        int effectiveChunkSize = chunkSizeBytes.HasValue
+            ? Math.Clamp(chunkSizeBytes.Value, 512, 4096)
+            : (firmware.ChunkSizeBytes > 0 ? firmware.ChunkSizeBytes : OtaChunker.DefaultChunkSizeBytes);
+        int effectiveChunkDelayMs = chunkDelayMs.HasValue
+            ? Math.Clamp(chunkDelayMs.Value, 20, 2000)
+            : 250;
+        int effectiveTotalChunks = OtaChunker.CountChunks(firmware.FileSizeBytes, effectiveChunkSize);
+
         bool claimed = await _deviceRepository.TryStartOtaCampaignAsync(
-            tenantId, device.Id, normalizedVersion, firmware.TotalChunks, StaleCampaignAfter, cancellationToken);
+            tenantId, device.Id, normalizedVersion, effectiveTotalChunks, StaleCampaignAfter, cancellationToken);
         if (!claimed)
         {
             return Result.Failure(new Error("OTA.AlreadyInProgress", "Ya hay una actualización OTA en curso para este dispositivo."));
@@ -454,14 +485,14 @@ public sealed class FirmwareOtaService : IFirmwareOtaService
             chipId: device.ChipId,
             version: normalizedVersion,
             currentChunk: 0,
-            totalChunks: firmware.TotalChunks,
+            totalChunks: effectiveTotalChunks,
             percentage: 0,
             status: "Starting",
             cancellationToken: cancellationToken);
 
         await AuditAsync(tenantId, actor, "FirmwareRolloutStarted",
             $"Actualización de {device.ChipId} a la versión {normalizedVersion} " +
-            $"({firmware.TotalChunks} trozos, sha256 {firmware.Sha256}).",
+            $"({effectiveTotalChunks} trozos de {effectiveChunkSize} B, delay {effectiveChunkDelayMs} ms, sha256 {firmware.Sha256}).",
             null, cancellationToken);
 
         // Lanzar transmisión en background.
@@ -473,7 +504,9 @@ public sealed class FirmwareOtaService : IFirmwareOtaService
         var shutdownToken = _appLifetime?.ApplicationStopping ?? CancellationToken.None;
         var backgroundToken = _campaignRegistry?.StartCampaign(device.Id, shutdownToken) ?? shutdownToken;
         var deviceId2 = device.Id;
-        _ = Task.Run(() => DispatchOtaTransmissionAsync(tenantId, deviceId2, firmware.Id, backgroundToken), backgroundToken);
+        _ = Task.Run(
+            () => DispatchOtaTransmissionAsync(tenantId, deviceId2, firmware.Id, effectiveChunkSize, effectiveChunkDelayMs, backgroundToken),
+            backgroundToken);
 
         return Result.Success();
     }
@@ -667,16 +700,27 @@ public sealed class FirmwareOtaService : IFirmwareOtaService
             string? current = rollbackDevice.OtaTargetVersion ?? rollbackDevice.FirmwareVersion;
             string currentNormalized = (current ?? string.Empty).Trim().TrimStart('v', 'V');
 
+            string? rollbackHardware = await ResolveDeviceHardwareVersionAsync(rollbackDevice.Id, cancellationToken);
             var records = await _firmwareRepository.GetRecordsAsync(
-                tenantId, take: 50, cancellationToken: cancellationToken);
+                tenantId, take: 100, cancellationToken: cancellationToken);
 
-            targetRecord = records.FirstOrDefault(r =>
-                IsModelAndHardwareCompatible(rollbackDevice.Model, null, r.TargetModel) &&
-                (currentNormalized.Length == 0 ||
-                 !string.Equals(
-                     r.FirmwareVersion.Trim().TrimStart('v', 'V'),
-                     currentNormalized,
-                     StringComparison.OrdinalIgnoreCase)));
+            var compatibleActive = records
+                .Where(r =>
+                    r.IsActive &&
+                    IsModelAndHardwareCompatible(rollbackDevice.Model, rollbackHardware, r.TargetModel) &&
+                    string.Equals(ResolveFirmwareChannel(r.FirmwareVersion), "stable", StringComparison.OrdinalIgnoreCase) &&
+                    (currentNormalized.Length == 0 ||
+                     !string.Equals(
+                         r.FirmwareVersion.Trim().TrimStart('v', 'V'),
+                         currentNormalized,
+                         StringComparison.OrdinalIgnoreCase)))
+                .ToList();
+
+            targetRecord = compatibleActive
+                .Where(r => !string.IsNullOrWhiteSpace(current) && CompareSemanticVersions(r.FirmwareVersion, current!) < 0)
+                .OrderByDescending(r => r.FirmwareVersion, Comparer<string>.Create(CompareSemanticVersions))
+                .FirstOrDefault()
+                ?? compatibleActive.FirstOrDefault();
 
             if (targetRecord is null)
             {
@@ -1265,13 +1309,32 @@ public sealed class FirmwareOtaService : IFirmwareOtaService
         return Convert.ToHexString(hasher.GetHashAndReset()).ToLowerInvariant();
     }
 
+    private async Task<string?> ResolveDeviceHardwareVersionAsync(Guid deviceId, CancellationToken ct)
+    {
+        if (_attributeRepository is null)
+            return null;
+
+        var clientAttrs = await _attributeRepository.GetByDeviceAndScopeAsync(
+            deviceId, Domain.Enums.AttributeScope.Client, ct);
+        foreach (var attr in clientAttrs)
+        {
+            if (string.Equals(attr.Key, "hardware_version", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(attr.Key, "chip_type", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!string.IsNullOrWhiteSpace(attr.Value))
+                    return attr.Value.Trim().Trim('"');
+            }
+        }
+
+        return null;
+    }
+
     private static async Task<string> ComputeFileHmacSha256Async(string fullPath, string otaHmacKey, int bufferSize, CancellationToken ct)
     {
         byte[] fullKeyBytes = System.Text.Encoding.UTF8.GetBytes(otaHmacKey.Trim());
-        byte[] keyBytes = fullKeyBytes.Length <= 64 ? fullKeyBytes : fullKeyBytes[..64];
         using var hmac = System.Security.Cryptography.IncrementalHash.CreateHMAC(
             System.Security.Cryptography.HashAlgorithmName.SHA256,
-            keyBytes);
+            fullKeyBytes);
         await using var fs = new FileStream(
             fullPath, FileMode.Open, FileAccess.Read, FileShare.Read,
             bufferSize: bufferSize > 0 ? bufferSize : 81920, useAsync: true);
@@ -1282,7 +1345,13 @@ public sealed class FirmwareOtaService : IFirmwareOtaService
         return Convert.ToHexString(hmac.GetHashAndReset()).ToLowerInvariant();
     }
 
-    private async Task DispatchOtaTransmissionAsync(Guid tenantId, Guid deviceId, Guid firmwareRecordId, CancellationToken ct)
+    private async Task DispatchOtaTransmissionAsync(
+        Guid tenantId,
+        Guid deviceId,
+        Guid firmwareRecordId,
+        int? requestedChunkSizeBytes,
+        int? requestedChunkDelayMs,
+        CancellationToken ct)
     {
         // Hueco del limitador de concurrencia ANTES de crear el ambito y de tocar la base:
         // un rollout de grupo crea una tarea por dispositivo, y si cada una abriera su
@@ -1348,7 +1417,12 @@ public sealed class FirmwareOtaService : IFirmwareOtaService
             // eran 100 copias completas simultaneas (en el Large Object Heap). Ahora cada
             // bomba lee del disco solo el trozo que va a publicar, reutilizando un unico
             // buffer del tamano del chunk.
-            int chunkSize = firmware.ChunkSizeBytes > 0 ? firmware.ChunkSizeBytes : OtaChunker.DefaultChunkSizeBytes;
+            int chunkSize = requestedChunkSizeBytes.HasValue
+                ? Math.Clamp(requestedChunkSizeBytes.Value, 512, 4096)
+                : (firmware.ChunkSizeBytes > 0 ? firmware.ChunkSizeBytes : OtaChunker.DefaultChunkSizeBytes);
+            int chunkDelayMs = requestedChunkDelayMs.HasValue
+                ? Math.Clamp(requestedChunkDelayMs.Value, 20, 2000)
+                : 250;
             long fileLength = new FileInfo(fullPath).Length;
 
             // LOW-5: re-verificar INTEGRIDAD antes de emitir. El sha256 y el tamaño se
@@ -1464,8 +1538,33 @@ public sealed class FirmwareOtaService : IFirmwareOtaService
                 // Publicar con QoS 1 a ota/{chipId}, el tópico al que el firmware está suscrito,
                 // CON caducidad: si la sesión del equipo persiste, un trozo que no se entregue
                 // no debe sobrevivir a la campaña y reinyectarse en ráfaga al reconectar.
-                await publisher.PublishAsync(otaTopic, payload,
-                    new MqttPublishOptions { Qos = 1, Retain = false, MessageExpiryInterval = ChunkExpirySeconds },
+                var chunkUserProps = new Dictionary<string, string>
+                {
+                    ["firmware_version"] = firmware.FirmwareVersion,
+                    ["sha256"] = sha256,
+                    ["part_index"] = partIndex.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                    ["total_parts"] = totalParts.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                };
+                if (!string.IsNullOrWhiteSpace(firmware.TargetModel))
+                {
+                    chunkUserProps["target_model"] = firmware.TargetModel.Trim();
+                }
+                if (!string.IsNullOrWhiteSpace(hmacSigHex))
+                {
+                    chunkUserProps["hmac_sig"] = hmacSigHex;
+                }
+
+                await publisher.PublishAsync(
+                    otaTopic,
+                    payload,
+                    new MqttPublishOptions
+                    {
+                        Qos = 1,
+                        Retain = false,
+                        MessageExpiryInterval = ChunkExpirySeconds,
+                        ContentType = "application/json",
+                        UserProperties = chunkUserProps
+                    },
                     ct);
 
                 // El progreso se aplica sobre la instancia RECIÉN LEÍDA y se guarda en su
@@ -1494,9 +1593,8 @@ public sealed class FirmwareOtaService : IFirmwareOtaService
                     status: "InProgress",
                     cancellationToken: ct);
 
-                // Retardo de 250ms (portado de FirmwareServices.cs) para no saturar la
-                // memoria flash del microcontrolador.
-                await Task.Delay(250, ct);
+                // Retardo configurable entre bloques para no saturar la memoria flash del microcontrolador.
+                await Task.Delay(chunkDelayMs, ct);
             }
 
             // Se han EMITIDO todos los trozos. Eso NO significa que la actualización haya

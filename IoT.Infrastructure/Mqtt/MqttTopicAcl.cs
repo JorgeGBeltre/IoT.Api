@@ -29,7 +29,7 @@ public static class MqttTopicAcl
     private static readonly string[] DeviceScopedPrefixes =
     {
         "ota", "event", "events", "commands", "command", "devices", "device",
-        "telemetry", "telemetria", "status", "glp",
+        "telemetry", "telemetria", "status", "glp", "access", "mqttv5",
         // El firmware GPS se suscribe a "config/<chipId>" (antes al literal "config",
         // compartido por todos los equipos).
         "config",
@@ -89,11 +89,33 @@ public static class MqttTopicAcl
         if (parts.Length < 2) return null;
         if (!DeviceScopedPrefixes.Contains(parts[0], StringComparer.OrdinalIgnoreCase)) return null;
 
-        // glp/<sub>/<id>: el identificador va en el tercer segmento (el sub-canal no puede ser comodín).
-        if (parts[0].Equals("glp", StringComparison.OrdinalIgnoreCase))
+        // glp/<sub>/<id> y access/<sub>/<id>: el identificador va en el tercer segmento (el sub-canal no puede ser comodín).
+        if (parts[0].Equals("glp", StringComparison.OrdinalIgnoreCase) ||
+            parts[0].Equals("access", StringComparison.OrdinalIgnoreCase))
         {
             if (parts.Length < 3 || parts[1] is "+" or "#") return null;
             return parts[2];
+        }
+
+        // mqttv5: soporta bajada mqttv5/{cmd|commands|config}/<id>, subida con ámbito mqttv5/<id>/{telemetry|status}
+        // y canales compartidos legacy mqttv5/{telemetry|status} (sin identificador de equipo).
+        if (parts[0].Equals("mqttv5", StringComparison.OrdinalIgnoreCase))
+        {
+            if (parts.Length == 2 &&
+                (parts[1].Equals("telemetry", StringComparison.OrdinalIgnoreCase) ||
+                 parts[1].Equals("status", StringComparison.OrdinalIgnoreCase)))
+            {
+                return null;
+            }
+
+            if (parts[1].Equals("cmd", StringComparison.OrdinalIgnoreCase) ||
+                parts[1].Equals("commands", StringComparison.OrdinalIgnoreCase) ||
+                parts[1].Equals("config", StringComparison.OrdinalIgnoreCase))
+            {
+                return parts.Length >= 3 ? parts[2] : null;
+            }
+
+            return parts.Length >= 3 ? parts[1] : null;
         }
 
         return parts[1];
@@ -123,6 +145,25 @@ public static class MqttTopicAcl
         if (parts.Length >= 2 &&
             parts[0].Equals("glp", StringComparison.OrdinalIgnoreCase) &&
             parts[1].Equals("config", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        // access/commands/<id> y mqttv5/cmd/<id>: canales de comandos/configuración por perfil.
+        if (parts.Length >= 2 &&
+            parts[0].Equals("access", StringComparison.OrdinalIgnoreCase) &&
+            (parts[1].Equals("commands", StringComparison.OrdinalIgnoreCase) ||
+             parts[1].Equals("command", StringComparison.OrdinalIgnoreCase) ||
+             parts[1].Equals("config", StringComparison.OrdinalIgnoreCase)))
+        {
+            return true;
+        }
+
+        if (parts.Length >= 2 &&
+            parts[0].Equals("mqttv5", StringComparison.OrdinalIgnoreCase) &&
+            (parts[1].Equals("cmd", StringComparison.OrdinalIgnoreCase) ||
+             parts[1].Equals("commands", StringComparison.OrdinalIgnoreCase) ||
+             parts[1].Equals("config", StringComparison.OrdinalIgnoreCase)))
         {
             return true;
         }

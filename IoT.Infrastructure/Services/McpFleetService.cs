@@ -17,6 +17,9 @@ public sealed class McpFleetService : IMcpFleetService
     private readonly IEventQueryService _eventQueryService;
     private readonly IMediator _mediator;
     private readonly ILogger<McpFleetService> _logger;
+    private string? _currentActor;
+
+    public void SetCurrentActor(string? actor) => _currentActor = actor;
 
     public McpFleetService(
         IDeviceRepository deviceRepository,
@@ -135,15 +138,12 @@ public sealed class McpFleetService : IMcpFleetService
                 metrics = latestTel.Metrics
             },
             attributes = attributes
-                .Where(a => !(a.Scope == Domain.Enums.AttributeScope.Server &&
-                              (a.Key.Equals("device_key", StringComparison.OrdinalIgnoreCase) ||
-                               a.Key.Equals("bind_token", StringComparison.OrdinalIgnoreCase) ||
-                               a.Key.Equals("ota_hmac_key", StringComparison.OrdinalIgnoreCase))))
+                .Where(a => !IoT.Protocols.Security.TelemetryRedaction.IsSecretName(a.Key))
                 .Select(a => new
                 {
                     scope = a.Scope.ToString(),
                     key = a.Key,
-                    value = a.Value,
+                    value = IoT.Protocols.Security.TelemetryRedaction.RedactPayload(a.Value) ?? a.Value,
                     lastUpdatedAt = a.LastUpdatedAt
                 }).ToList()
         };
@@ -169,13 +169,14 @@ public sealed class McpFleetService : IMcpFleetService
             return Result<Guid>.Failure(new Error("DeviceNotFound", "El dispositivo no existe o no pertenece a tu organización."));
         }
 
+        string actor = string.IsNullOrWhiteSpace(_currentActor) ? "MCP-AI-Assistant" : $"MCP:{_currentActor.Trim()}";
         string clientRequestId = Guid.NewGuid().ToString("N");
         var command = new SendCommandToDeviceCommand(
             TenantId: tenantId,
             DeviceId: deviceId,
             CommandName: commandName,
             PayloadJson: payloadJson,
-            RequestedBy: "MCP-AI-Assistant",
+            RequestedBy: actor,
             ClientRequestId: clientRequestId);
 
         return await _mediator.Send(command, cancellationToken);

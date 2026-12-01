@@ -28,6 +28,7 @@ public sealed class LoginCommandHandler : IRequestHandler<LoginCommand, Result<A
     private readonly ITenantContext? _tenantContext;
     private readonly ICustomerRepository? _customerRepository;
     private readonly IPermissionService? _permissionService;
+    private readonly ITenantRepository? _tenantRepository;
 
     public LoginCommandHandler(
         IUserRepository userRepository,
@@ -38,7 +39,8 @@ public sealed class LoginCommandHandler : IRequestHandler<LoginCommand, Result<A
         ILogger<LoginCommandHandler> logger,
         ITenantContext? tenantContext = null,
         ICustomerRepository? customerRepository = null,
-        IPermissionService? permissionService = null)
+        IPermissionService? permissionService = null,
+        ITenantRepository? tenantRepository = null)
     {
         _userRepository = userRepository;
         _passwordHasher = passwordHasher;
@@ -49,6 +51,7 @@ public sealed class LoginCommandHandler : IRequestHandler<LoginCommand, Result<A
         _tenantContext = tenantContext;
         _customerRepository = customerRepository;
         _permissionService = permissionService;
+        _tenantRepository = tenantRepository;
     }
 
     public async Task<Result<AuthTokenResult>> Handle(LoginCommand request, CancellationToken cancellationToken)
@@ -66,11 +69,20 @@ public sealed class LoginCommandHandler : IRequestHandler<LoginCommand, Result<A
         }
         else
         {
-            var candidates = await _userRepository.FindCandidatesByUsernameOrEmailGlobalAsync(request.UsernameOrEmail, 5, cancellationToken);
+            var candidates = await _userRepository.FindCandidatesByUsernameOrEmailGlobalAsync(request.UsernameOrEmail, 10, cancellationToken);
             if (candidates.Count > 0)
             {
-                user = candidates.FirstOrDefault(c => c.IsActive && !c.IsLockedOut && _passwordHasher.Verify(request.Password, c.PasswordHash))
-                    ?? candidates[0];
+                var matchingPasswordUsers = candidates
+                    .Where(c => c.IsActive && !c.IsLockedOut && _passwordHasher.Verify(request.Password, c.PasswordHash))
+                    .ToList();
+                if (matchingPasswordUsers.Select(c => c.TenantId).Distinct().Count() > 1)
+                {
+                    return Result<AuthTokenResult>.Failure(new Error(
+                        "Auth.TenantRequired",
+                        "Existen múltiples organizaciones asociadas a esta cuenta. Especifique el identificador de organización (TenantId)."));
+                }
+
+                user = matchingPasswordUsers.FirstOrDefault() ?? candidates[0];
             }
             else
             {
@@ -82,6 +94,16 @@ public sealed class LoginCommandHandler : IRequestHandler<LoginCommand, Result<A
         {
             _logger.LogWarning("Failed login attempt for unknown/inactive user: {Identifier}", request.UsernameOrEmail);
             return Result<AuthTokenResult>.Failure(new Error("Auth.InvalidCredentials", "Credenciales incorrectas o usuario inactivo."));
+        }
+
+        if (_tenantRepository is not null)
+        {
+            var tenant = await _tenantRepository.GetByIdAsync(user.TenantId, cancellationToken);
+            if (tenant is { IsActive: false })
+            {
+                _logger.LogWarning("Login rejected for user {Username} because Tenant {TenantId} is inactive", user.Username, user.TenantId);
+                return Result<AuthTokenResult>.Failure(new Error("Auth.TenantInactive", "La organización asociada a esta cuenta se encuentra desactivada."));
+            }
         }
 
         if (user.IsLockedOut)
@@ -102,21 +124,22 @@ public sealed class LoginCommandHandler : IRequestHandler<LoginCommand, Result<A
             return Result<AuthTokenResult>.Failure(new Error("Auth.InvalidCredentials", "Credenciales incorrectas o usuario inactivo."));
         }
 
-        user.RecordSuccessfulLogin();
-        await _auditLogRepository.AddAsync(new AuditLog(
-            Guid.NewGuid(), user.TenantId, user.Id, user.Username, "LoginSuccess", "Inicio de sesión exitoso.", request.IpAddress, request.UserAgent), cancellationToken);
-        await _unitOfWork.SaveChangesAsync(cancellationToken);
-
-        // Jerarquía multinivel (ADR-013): resolver el Path del nodo del usuario EN EL SERVIDOR para
-        // emitirlo como claim firmado. Corre en el scope de sistema del login (IgnoreQueryFilters).
-        // Si el usuario no tiene nodo (o no hay repositorio en un test), no se emiten claims de
-        // customer y el token no restringe el subárbol (NO DISRUPTIVO).
         string? customerPath = null;
         if (_customerRepository is not null && user.CustomerId.HasValue && user.CustomerId.Value != Guid.Empty)
         {
             var customer = await _customerRepository.GetByIdAsync(user.CustomerId.Value, cancellationToken);
+            if (customer is { IsActive: false })
+            {
+                _logger.LogWarning("Login rejected for user {Username} because Customer {CustomerId} is inactive", user.Username, user.CustomerId.Value);
+                return Result<AuthTokenResult>.Failure(new Error("Auth.CustomerInactive", "El nodo cliente asociado a esta cuenta se encuentra desactivado."));
+            }
             customerPath = customer?.Path;
         }
+
+        user.RecordSuccessfulLogin();
+        await _auditLogRepository.AddAsync(new AuditLog(
+            Guid.NewGuid(), user.TenantId, user.Id, user.Username, "LoginSuccess", "Inicio de sesión exitoso.", request.IpAddress, request.UserAgent), cancellationToken);
+        await _unitOfWork.SaveChangesAsync(cancellationToken);
 
         var permissions = _permissionService != null
             ? await _permissionService.GetEffectivePermissionsAsync(user.TenantId, user.Id, user.RoleName, user.RoleId, cancellationToken)
@@ -165,13 +188,29 @@ public sealed class ForgotPasswordCommandHandler : IRequestHandler<ForgotPasswor
         // Recuperación anónima: sin tenant ambiental. Operación de sistema (ADR-003 D6).
         if (_tenantContext != null) _tenantContext.IsSystemOperation = true;
 
-        var user = request.TenantId != Guid.Empty
-            ? await _userRepository.GetByEmailAsync(request.TenantId, request.Email, cancellationToken)
-            : await _userRepository.FindByUsernameOrEmailGlobalAsync(request.Email, cancellationToken);
+        User? user;
+        if (request.TenantId != Guid.Empty)
+        {
+            user = await _userRepository.GetByEmailAsync(request.TenantId, request.Email, cancellationToken);
+        }
+        else
+        {
+            var candidates = await _userRepository.FindCandidatesByUsernameOrEmailGlobalAsync(request.Email, 5, cancellationToken);
+            if (candidates.Select(c => c.TenantId).Distinct().Count() > 1)
+            {
+                return Result<string>.Failure(new Error(
+                    "Auth.TenantRequired",
+                    "Existen múltiples organizaciones asociadas a este correo. Especifique el TenantId."));
+            }
+            user = candidates.FirstOrDefault()
+                ?? await _userRepository.FindByUsernameOrEmailGlobalAsync(request.Email, cancellationToken);
+        }
+
+        const string genericRecoveryMessage = "Si el correo está registrado, se ha enviado un código de recuperación OTP.";
         if (user is null || !user.IsActive)
         {
             // Security best practice: Do not disclose if email exists
-            return Result<string>.Success("Si el correo está registrado, se ha enviado un código de recuperación OTP.");
+            return Result<string>.Success(genericRecoveryMessage);
         }
 
         var (otpEntity, plainCode) = OtpCode.Generate(user.TenantId, user.Email, user.Id, OtpPurpose.PasswordReset, expirationMinutes: 15);
@@ -181,7 +220,7 @@ public sealed class ForgotPasswordCommandHandler : IRequestHandler<ForgotPasswor
         await _emailService.SendPasswordResetOtpEmailAsync(user.Email, user.Username, plainCode, cancellationToken);
         _logger.LogInformation("Password reset OTP generated and dispatched via MailKit for {Email}", user.Email);
 
-        return Result<string>.Success("Código de recuperación OTP enviado exitosamente al correo.");
+        return Result<string>.Success(genericRecoveryMessage);
     }
 }
 
@@ -213,7 +252,16 @@ public sealed class VerifyOtpCommandHandler : IRequestHandler<VerifyOtpCommand, 
         Guid effectiveTenantId = request.TenantId;
         if (effectiveTenantId == Guid.Empty)
         {
-            var resolvedUser = await _userRepository.FindByUsernameOrEmailGlobalAsync(request.Email, cancellationToken);
+            var candidates = await _userRepository.FindCandidatesByUsernameOrEmailGlobalAsync(request.Email, 5, cancellationToken);
+            if (candidates.Select(c => c.TenantId).Distinct().Count() > 1)
+            {
+                return Result<string>.Failure(new Error(
+                    "Auth.TenantRequired",
+                    "Existen múltiples organizaciones asociadas a este correo. Especifique el TenantId."));
+            }
+
+            var resolvedUser = candidates.FirstOrDefault()
+                ?? await _userRepository.FindByUsernameOrEmailGlobalAsync(request.Email, cancellationToken);
             if (resolvedUser is null || !resolvedUser.IsActive)
             {
                 return Result<string>.Failure(new Error("Otp.NotFound", "No hay un código OTP activo o ya ha expirado."));
@@ -283,9 +331,25 @@ public sealed class ResetPasswordCommandHandler : IRequestHandler<ResetPasswordC
         // Reset anónimo con token: sin tenant ambiental. Operación de sistema (ADR-003 D6).
         if (_tenantContext != null) _tenantContext.IsSystemOperation = true;
 
-        var user = request.TenantId != Guid.Empty
-            ? await _userRepository.GetByEmailAsync(request.TenantId, request.Email, cancellationToken)
-            : await _userRepository.FindByUsernameOrEmailGlobalAsync(request.Email, cancellationToken);
+        User? user;
+        if (request.TenantId != Guid.Empty)
+        {
+            user = await _userRepository.GetByEmailAsync(request.TenantId, request.Email, cancellationToken);
+        }
+        else
+        {
+            var candidates = await _userRepository.FindCandidatesByUsernameOrEmailGlobalAsync(request.Email, 5, cancellationToken);
+            if (candidates.Select(c => c.TenantId).Distinct().Count() > 1)
+            {
+                return Result<string>.Failure(new Error(
+                    "Auth.TenantRequired",
+                    "Existen múltiples organizaciones asociadas a este correo. Especifique el TenantId."));
+            }
+
+            user = candidates.FirstOrDefault()
+                ?? await _userRepository.FindByUsernameOrEmailGlobalAsync(request.Email, cancellationToken);
+        }
+
         if (user is null || !user.IsActive)
             return Result<string>.Failure(new Error("User.NotFound", "Usuario no encontrado."));
 
@@ -306,6 +370,9 @@ public sealed class ResetPasswordCommandHandler : IRequestHandler<ResetPasswordC
 
         string newHash = _passwordHasher.Hash(request.NewPassword);
         user.UpdatePassword(newHash);
+        user.RotateSecurityStamp();
+        _userRepository.Update(user);
+        await _otpRepository.RevokeActiveResetTokensAsync(user.TenantId, user.Id, cancellationToken);
 
         await _auditLogRepository.AddAsync(new AuditLog(
             Guid.NewGuid(), user.TenantId, user.Id, user.Username, "PasswordReset", "Contraseña restablecida exitosamente.", request.IpAddress, request.UserAgent), cancellationToken);
@@ -336,6 +403,7 @@ public sealed class ChangeTemporaryPasswordCommandHandler : IRequestHandler<Chan
     private readonly ITenantContext? _tenantContext;
     private readonly ICustomerRepository? _customerRepository;
     private readonly IPermissionService? _permissionService;
+    private readonly IOtpRepository? _otpRepository;
 
     public ChangeTemporaryPasswordCommandHandler(
         IUserRepository userRepository,
@@ -345,7 +413,8 @@ public sealed class ChangeTemporaryPasswordCommandHandler : IRequestHandler<Chan
         IUnitOfWork unitOfWork,
         ITenantContext? tenantContext = null,
         ICustomerRepository? customerRepository = null,
-        IPermissionService? permissionService = null)
+        IPermissionService? permissionService = null,
+        IOtpRepository? otpRepository = null)
     {
         _userRepository = userRepository;
         _passwordHasher = passwordHasher;
@@ -355,6 +424,7 @@ public sealed class ChangeTemporaryPasswordCommandHandler : IRequestHandler<Chan
         _tenantContext = tenantContext;
         _customerRepository = customerRepository;
         _permissionService = permissionService;
+        _otpRepository = otpRepository;
     }
 
     public async Task<Result<AuthTokenResult>> Handle(ChangeTemporaryPasswordCommand request, CancellationToken cancellationToken)
@@ -362,9 +432,27 @@ public sealed class ChangeTemporaryPasswordCommandHandler : IRequestHandler<Chan
         // Cambio de clave temporal (pre-sesión): sin tenant ambiental. Operación de sistema (ADR-003 D6).
         if (_tenantContext != null) _tenantContext.IsSystemOperation = true;
 
-        User? user = request.TenantId != Guid.Empty
-            ? await _userRepository.GetByUsernameAsync(request.TenantId, request.Username, cancellationToken)
-            : await _userRepository.FindByUsernameOrEmailGlobalAsync(request.Username, cancellationToken);
+        User? user;
+        if (request.TenantId != Guid.Empty)
+        {
+            user = await _userRepository.GetByUsernameAsync(request.TenantId, request.Username, cancellationToken)
+                ?? await _userRepository.GetByEmailAsync(request.TenantId, request.Username, cancellationToken);
+        }
+        else
+        {
+            var candidates = await _userRepository.FindCandidatesByUsernameOrEmailGlobalAsync(request.Username, 10, cancellationToken);
+            var provisionalMatches = candidates.Where(c => c.IsActive && c.MustChangePassword).ToList();
+            if (provisionalMatches.Select(c => c.TenantId).Distinct().Count() > 1)
+            {
+                return Result<AuthTokenResult>.Failure(new Error(
+                    "Auth.TenantRequired",
+                    "Existen múltiples invitaciones activas para este correo. Especifique el TenantId."));
+            }
+
+            user = provisionalMatches.FirstOrDefault()
+                ?? candidates.FirstOrDefault()
+                ?? await _userRepository.FindByUsernameOrEmailGlobalAsync(request.Username, cancellationToken);
+        }
 
         if (user is null || !user.IsActive)
         {
@@ -402,6 +490,12 @@ public sealed class ChangeTemporaryPasswordCommandHandler : IRequestHandler<Chan
 
         string newHash = _passwordHasher.Hash(request.NewPassword);
         user.UpdatePassword(newHash);
+        user.RotateSecurityStamp();
+        _userRepository.Update(user);
+        if (_otpRepository is not null)
+        {
+            await _otpRepository.RevokeActiveResetTokensAsync(user.TenantId, user.Id, cancellationToken);
+        }
 
         await _auditLogRepository.AddAsync(new AuditLog(
             Guid.NewGuid(), user.TenantId, user.Id, user.Username, "ChangeTemporaryPassword", "Contraseña temporal cambiada exitosamente.", request.IpAddress, request.UserAgent), cancellationToken);
@@ -414,6 +508,10 @@ public sealed class ChangeTemporaryPasswordCommandHandler : IRequestHandler<Chan
         if (_customerRepository is not null && user.CustomerId.HasValue && user.CustomerId.Value != Guid.Empty)
         {
             var customer = await _customerRepository.GetByIdAsync(user.CustomerId.Value, cancellationToken);
+            if (customer is { IsActive: false })
+            {
+                return Result<AuthTokenResult>.Failure(new Error("Auth.CustomerInactive", "El nodo cliente asociado a esta cuenta se encuentra desactivado."));
+            }
             customerPath = customer?.Path;
         }
 
@@ -615,7 +713,7 @@ public sealed class RegisterAccountCommandHandler : IRequestHandler<RegisterAcco
         }
 
         var existingByEmail = await _userRepository.FindByUsernameOrEmailGlobalAsync(normalizedEmail, cancellationToken);
-        if (existingByEmail is not null && !existingByEmail.MustChangePassword)
+        if (existingByEmail is not null)
         {
             return Result<AuthTokenResult>.Failure(new Error("Auth.EmailAlreadyRegistered", "Ya existe una cuenta asociada a este correo electrónico."));
         }
@@ -627,7 +725,7 @@ public sealed class RegisterAccountCommandHandler : IRequestHandler<RegisterAcco
         if (!string.Equals(desiredUsername, normalizedEmail, StringComparison.OrdinalIgnoreCase))
         {
             var existingByUsername = await _userRepository.FindByUsernameOrEmailGlobalAsync(desiredUsername, cancellationToken);
-            if (existingByUsername is not null && !existingByUsername.MustChangePassword)
+            if (existingByUsername is not null)
             {
                 return Result<AuthTokenResult>.Failure(new Error("Auth.UsernameTaken", "El nombre de usuario elegido ya está en uso."));
             }
@@ -779,19 +877,22 @@ public sealed class ChangePasswordCommandHandler : IRequestHandler<ChangePasswor
     private readonly IAuditLogRepository _auditLogRepository;
     private readonly IUnitOfWork _unitOfWork;
     private readonly ITenantContext? _tenantContext;
+    private readonly IOtpRepository? _otpRepository;
 
     public ChangePasswordCommandHandler(
         IUserRepository userRepository,
         IPasswordHasher passwordHasher,
         IAuditLogRepository auditLogRepository,
         IUnitOfWork unitOfWork,
-        ITenantContext? tenantContext = null)
+        ITenantContext? tenantContext = null,
+        IOtpRepository? otpRepository = null)
     {
         _userRepository = userRepository;
         _passwordHasher = passwordHasher;
         _auditLogRepository = auditLogRepository;
         _unitOfWork = unitOfWork;
         _tenantContext = tenantContext;
+        _otpRepository = otpRepository;
     }
 
     public async Task<Result> Handle(ChangePasswordCommand request, CancellationToken cancellationToken)
@@ -850,6 +951,10 @@ public sealed class ChangePasswordCommandHandler : IRequestHandler<ChangePasswor
         user.UpdatePassword(newHash);
         user.RotateSecurityStamp();
         _userRepository.Update(user);
+        if (_otpRepository is not null)
+        {
+            await _otpRepository.RevokeActiveResetTokensAsync(user.TenantId, user.Id, cancellationToken);
+        }
 
         await _auditLogRepository.AddAsync(new AuditLog(
             Guid.NewGuid(),

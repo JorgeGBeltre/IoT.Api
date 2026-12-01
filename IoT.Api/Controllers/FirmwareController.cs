@@ -161,7 +161,21 @@ public sealed class FirmwareController : ControllerBase
         if (string.IsNullOrWhiteSpace(request?.FirmwareVersion))
             return BadRequest(new { error = "FirmwareVersion es obligatoria." });
 
-        var result = await _firmwareOtaService.StartDeviceOtaAsync(_tenantContext.TenantId, deviceId, request.FirmwareVersion, User.Identity?.Name, cancellationToken);
+        var result = request.ChunkSizeBytes.HasValue || request.ChunkDelayMs.HasValue
+            ? await _firmwareOtaService.StartDeviceOtaAsync(
+                _tenantContext.TenantId,
+                deviceId,
+                request.FirmwareVersion,
+                User.Identity?.Name,
+                request.ChunkSizeBytes,
+                request.ChunkDelayMs,
+                cancellationToken)
+            : await _firmwareOtaService.StartDeviceOtaAsync(
+                _tenantContext.TenantId,
+                deviceId,
+                request.FirmwareVersion,
+                User.Identity?.Name,
+                cancellationToken);
 
         if (result.IsFailure)
             return BadRequest(new { error = result.Error.Message });

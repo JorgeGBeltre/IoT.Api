@@ -23,6 +23,16 @@ public interface IFirmwareOtaService
         string? actor = null,
         CancellationToken cancellationToken = default);
 
+    Task<Result> StartDeviceOtaAsync(
+        Guid tenantId,
+        Guid deviceId,
+        string version,
+        string? actor,
+        int? chunkSizeBytes,
+        int? chunkDelayMs,
+        CancellationToken cancellationToken = default) =>
+        StartDeviceOtaAsync(tenantId, deviceId, version, actor, cancellationToken);
+
     Task<Result> StartGroupOtaAsync(
         Guid tenantId,
         Guid groupId,

@@ -230,6 +230,15 @@ public sealed class CanonicalDeviceTelemetry
         if (Odometer.HasValue) numericMetrics["odometer"] = Odometer.Value;
         if (EngineHours.HasValue) numericMetrics["engine_hours"] = EngineHours.Value;
         if (FuelLevel.HasValue) numericMetrics["fuel_level"] = FuelLevel.Value;
+        if (Ignition.HasValue)
+        {
+            if (!numericMetrics.ContainsKey("ignition")) numericMetrics["ignition"] = Ignition.Value ? 1.0 : 0.0;
+            if (!numericMetrics.ContainsKey("acc")) numericMetrics["acc"] = Ignition.Value ? 1.0 : 0.0;
+        }
+        if (Emergency.HasValue)
+        {
+            if (!numericMetrics.ContainsKey("emergency")) numericMetrics["emergency"] = Emergency.Value ? 1.0 : 0.0;
+        }
 
         // Poblar atributos canónicos si están definidos
         if (!string.IsNullOrWhiteSpace(ChipId)) attributes["chip_id"] = ChipId;

@@ -138,9 +138,12 @@ if (jwtSecret.Length < 32)
 // En producción, rechazar los secretos de ejemplo/desarrollo (evita firmar tokens con una clave pública conocida).
 if (!builder.Environment.IsDevelopment() &&
     (jwtSecret.Contains("DO-NOT-USE-IN-PROD", StringComparison.OrdinalIgnoreCase) ||
-     jwtSecret.Contains("LocalDevelopmentOnly", StringComparison.OrdinalIgnoreCase)))
+     jwtSecret.Contains("LocalDevelopmentOnly", StringComparison.OrdinalIgnoreCase) ||
+     jwtSecret.Contains("__CAMBIAR_JWT_SECRET", StringComparison.OrdinalIgnoreCase) ||
+     jwtSecret.Contains("IoT-SaaS-Enterprise-Platform-Secret-Key", StringComparison.OrdinalIgnoreCase) ||
+     jwtSecret.Contains("generate_with_openssl", StringComparison.OrdinalIgnoreCase)))
 {
-    throw new InvalidOperationException("Critical Security Failure: el 'Jwt:SecretKey' de desarrollo no puede usarse en producción. Rote el secreto a un valor único por despliegue.");
+    throw new InvalidOperationException("Critical Security Failure: el 'Jwt:SecretKey' de ejemplo/desarrollo no puede usarse en producción. Rote el secreto a un valor único por despliegue.");
 }
 
 string jwtIssuer = builder.Configuration["Jwt:Issuer"] ?? "IoT-SaaS-Platform";
@@ -163,7 +166,7 @@ builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
             ClockSkew = TimeSpan.Zero
         };
 
-        // Allow SignalR to read access token from query string
+        // Allow SignalR to read access token from query string and validate SecurityStamp / IsActive on DB-backed sessions
         options.Events = new JwtBearerEvents
         {
             OnMessageReceived = context =>
@@ -175,6 +178,73 @@ builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
                     context.Token = accessToken;
                 }
                 return Task.CompletedTask;
+            },
+            OnTokenValidated = async context =>
+            {
+                var principal = context.Principal;
+                if (principal is null)
+                {
+                    context.Fail("Invalid principal.");
+                    return;
+                }
+
+                var sstClaim = principal.FindFirst("sst")?.Value;
+                var subClaim = principal.FindFirst(System.Security.Claims.ClaimTypes.NameIdentifier)?.Value
+                    ?? principal.FindFirst("sub")?.Value;
+                var tenantClaim = principal.FindFirst("tenant_id")?.Value;
+
+                if (!string.IsNullOrEmpty(sstClaim) &&
+                    Guid.TryParse(subClaim, out var userId) && userId != Guid.Empty &&
+                    Guid.TryParse(tenantClaim, out var tenantId) && tenantId != Guid.Empty)
+                {
+                    var sp = context.HttpContext.RequestServices;
+                    var userRepo = sp.GetService<IoT.Domain.Repositories.IUserRepository>();
+                    var tenantCtx = sp.GetService<IoT.Application.Common.Interfaces.ITenantContext>();
+                    if (userRepo is not null)
+                    {
+                        using var _ = IoT.Application.Common.Interfaces.TenantContextExtensions.BeginSystemOperationIfPresent(tenantCtx);
+                        var user = await userRepo.GetByIdSystemAsync(tenantId, userId, context.HttpContext.RequestAborted);
+                        if (user is not null)
+                        {
+                            byte[] expectedSst = Encoding.UTF8.GetBytes(user.SecurityStamp ?? string.Empty);
+                            byte[] providedSst = Encoding.UTF8.GetBytes(sstClaim);
+                            if (!user.IsActive ||
+                                user.IsLockedOut ||
+                                expectedSst.Length == 0 ||
+                                expectedSst.Length != providedSst.Length ||
+                                !System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(expectedSst, providedSst))
+                            {
+                                context.Fail("Session has been revoked or deactivated.");
+                                return;
+                            }
+
+                            var tenantRepo = sp.GetService<IoT.Domain.Repositories.ITenantRepository>();
+                            if (tenantRepo is not null)
+                            {
+                                var tenant = await tenantRepo.GetByIdAsync(tenantId, context.HttpContext.RequestAborted);
+                                if (tenant is { IsActive: false })
+                                {
+                                    context.Fail("Tenant is inactive.");
+                                    return;
+                                }
+                            }
+
+                            if (user.CustomerId.HasValue && user.CustomerId.Value != Guid.Empty)
+                            {
+                                var customerRepo = sp.GetService<IoT.Domain.Repositories.ICustomerRepository>();
+                                if (customerRepo is not null)
+                                {
+                                    var customer = await customerRepo.GetByIdAsync(user.CustomerId.Value, context.HttpContext.RequestAborted);
+                                    if (customer is { IsActive: false })
+                                    {
+                                        context.Fail("Customer node is inactive.");
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         };
     });
@@ -248,6 +318,36 @@ builder.Services.AddAuthorization(options =>
     // configurados son la ÚNICA puerta, sin puente por permiso) para que fijar Authorization:BrokerManageRoles
     // a un perfil de plataforma lo restrinja de verdad. Registro compartido con las pruebas (misma mecánica).
     IoT.Api.Common.AuthorizationPolicies.AddBrokerManagePolicy(options, builder.Configuration);
+
+    options.AddPolicy("PlatformMetrics", policy =>
+        policy.RequireAuthenticatedUser()
+              .RequireAssertion(ctx =>
+              {
+                  if (ctx.User.IsInRole("SuperAdmin"))
+                      return true;
+
+                  if (ctx.Resource is HttpContext httpCtx)
+                  {
+                      string? configuredScrapeKey = builder.Configuration["Observability:MetricsScrapeKey"];
+                      if (!string.IsNullOrWhiteSpace(configuredScrapeKey) &&
+                          httpCtx.Request.Headers.TryGetValue("X-Metrics-Key", out var provided) &&
+                          System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(
+                              Encoding.UTF8.GetBytes(provided.ToString().Trim()),
+                              Encoding.UTF8.GetBytes(configuredScrapeKey.Trim())))
+                      {
+                          return true;
+                      }
+
+                      var remoteIp = httpCtx.Connection.RemoteIpAddress;
+                      if (remoteIp is not null && System.Net.IPAddress.IsLoopback(remoteIp) &&
+                          !IoT.Api.Common.AuthorizationPolicies.IsSubCustomerScoped(ctx.User))
+                      {
+                          return true;
+                      }
+                  }
+
+                  return false;
+              }));
 });
 
 // 7. Swagger / OpenAPI Documentation
@@ -332,7 +432,7 @@ app.UseAuthentication();
 app.UseAuthorization();
 app.UseMiddleware<TenantResolutionMiddleware>();
 
-app.MapMetrics("/metrics").RequireAuthorization(IoT.Api.Common.AuthorizationPolicies.TenantAdmin);
+app.MapMetrics("/metrics").RequireAuthorization("PlatformMetrics");
 
 app.MapControllers();
 app.MapHub<FleetHub>("/hubs/fleet");

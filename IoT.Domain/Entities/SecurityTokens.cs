@@ -93,6 +93,8 @@ public sealed class OtpCode : Entity<Guid>, ITenantScoped
 
         return false;
     }
+
+    public void Revoke() => IsUsed = true;
 }
 
 public sealed class PasswordResetToken : Entity<Guid>, ITenantScoped
@@ -140,6 +142,8 @@ public sealed class PasswordResetToken : Entity<Guid>, ITenantScoped
 
         return false;
     }
+
+    public void Revoke() => IsUsed = true;
 }
 
 public sealed class AuditLog : Entity<Guid>, ITenantScoped

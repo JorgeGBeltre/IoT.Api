@@ -56,6 +56,7 @@ public sealed class JwtTokenGenerator : IJwtTokenGenerator
             new(JwtRegisteredClaimNames.Email, user.Email),
             new(JwtRegisteredClaimNames.Jti, Guid.NewGuid().ToString("N")),
             new("tenant_id", tenantId.ToString()),
+            new("sst", user.SecurityStamp),
             new(ClaimTypes.Role, user.RoleName),
             new("full_name", user.FullName),
             new("must_change_password", user.MustChangePassword ? "true" : "false")

@@ -173,6 +173,13 @@ public sealed class DevicesController : ControllerBase
     [ProducesResponseType(StatusCodes.Status400BadRequest)]
     public async Task<IActionResult> ClaimDevice([FromBody] ClaimDeviceRequest request, CancellationToken cancellationToken)
     {
+        bool allowCustomerReassignment = true;
+        if (HttpContext?.RequestServices?.GetService<IAuthorizationService>() is { } authz)
+        {
+            var adminCheck = await authz.AuthorizeAsync(User, null, AuthorizationPolicies.CustomerAdmin);
+            allowCustomerReassignment = adminCheck.Succeeded;
+        }
+
         var result = await _mediator.Send(
             new ClaimDeviceCommand(
                 _tenantContext.TenantId,
@@ -183,12 +190,15 @@ public sealed class DevicesController : ControllerBase
                 request.Manufacturer,
                 request.MacAddress,
                 request.TargetCustomerId,
-                User.Identity?.Name),
+                User.Identity?.Name,
+                allowCustomerReassignment),
             cancellationToken);
 
         if (result.IsFailure)
         {
-            return BadRequest(new { error = result.Error.Message });
+            return result.Error.Code == "Customer.Forbidden"
+                ? StatusCode(StatusCodes.Status403Forbidden, new { error = result.Error.Message, code = result.Error.Code })
+                : BadRequest(new { error = result.Error.Message, code = result.Error.Code });
         }
 
         var claimed = result.Value;
@@ -390,6 +400,34 @@ public sealed class DevicesController : ControllerBase
             return BadRequest(new { error = "El conector LAN Zeroconf no está habilitado." });
         }
 
+        string normalizedEndpoint = (request.Endpoint ?? string.Empty).Trim().TrimStart('/');
+        if (normalizedEndpoint.StartsWith("zeroconf/", StringComparison.OrdinalIgnoreCase))
+        {
+            normalizedEndpoint = normalizedEndpoint["zeroconf/".Length..];
+        }
+
+        if (HttpContext?.RequestServices?.GetService<IAuthorizationService>() is { } lanAuthz)
+        {
+            if (normalizedEndpoint.Equals("ota_unlock", StringComparison.OrdinalIgnoreCase) ||
+                normalizedEndpoint.Equals("ota_flash", StringComparison.OrdinalIgnoreCase))
+            {
+                var fwAuth = await lanAuthz.AuthorizeAsync(User, null, AuthorizationPolicies.FirmwareManage);
+                if (!fwAuth.Succeeded)
+                {
+                    return Forbid();
+                }
+            }
+            else if (!normalizedEndpoint.Equals("info", StringComparison.OrdinalIgnoreCase) &&
+                     !normalizedEndpoint.Equals("signal_strength", StringComparison.OrdinalIgnoreCase))
+            {
+                var cmdAuth = await lanAuthz.AuthorizeAsync(User, null, AuthorizationPolicies.DeviceCommand);
+                if (!cmdAuth.Succeeded)
+                {
+                    return Forbid();
+                }
+            }
+        }
+
         var devResult = await _mediator.Send(new GetDeviceByIdQuery(_tenantContext.TenantId, id), cancellationToken);
         if (devResult.IsFailure)
         {
@@ -397,7 +435,8 @@ public sealed class DevicesController : ControllerBase
         }
 
         string? resolvedKey = request.DeviceKey;
-        if (string.IsNullOrWhiteSpace(resolvedKey) && _attributeRepository is not null)
+        bool usedCallerProvidedKey = !string.IsNullOrWhiteSpace(resolvedKey);
+        if (!usedCallerProvidedKey && _attributeRepository is not null)
         {
             var serverAttrs = await _attributeRepository.GetByDeviceAndScopeAsync(
                 id,
@@ -411,19 +450,10 @@ public sealed class DevicesController : ControllerBase
             ? request.Data.Value.GetRawText()
             : "{}";
 
-        string? prebuiltEncryptedEnvelope = null;
-        if (!string.IsNullOrWhiteSpace(resolvedKey))
-        {
-            prebuiltEncryptedEnvelope = LanZeroconfCrypto.BuildEncryptedEnvelopeJson(
-                innerJson,
-                resolvedKey,
-                devResult.Value.ChipId);
-        }
-
         var execResult = await _lanConnector.SendLanCommandAsync(
             request.Host,
             request.Port,
-            request.Endpoint,
+            normalizedEndpoint,
             innerJson,
             devResult.Value.ChipId,
             resolvedKey,
@@ -433,6 +463,18 @@ public sealed class DevicesController : ControllerBase
         if (execResult.IsFailure)
         {
             return BadRequest(new { error = execResult.Error.Message });
+        }
+
+        // Only return a prebuilt encrypted envelope if the caller explicitly supplied their own DeviceKey
+        // (never expose arbitrary ciphertexts encrypted under the redacted Server["device_key"]).
+        string? prebuiltEncryptedEnvelope = null;
+        if (usedCallerProvidedKey && !string.IsNullOrWhiteSpace(resolvedKey))
+        {
+            prebuiltEncryptedEnvelope = LanZeroconfCrypto.BuildEncryptedEnvelopeJson(
+                innerJson,
+                resolvedKey,
+                devResult.Value.ChipId,
+                endpoint: $"/zeroconf/{normalizedEndpoint.ToLowerInvariant()}");
         }
 
         return Ok(new

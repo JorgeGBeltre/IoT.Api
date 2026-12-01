@@ -10,6 +10,78 @@ public sealed class FleetHub : Hub
 {
     private const string TenantClaim = "tenant_id";
 
+    // Tracks subtree-scoped SignalR subscriptions per device so customer reassignment can evict stale listeners immediately
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<Guid, System.Collections.Concurrent.ConcurrentDictionary<string, HashSet<Guid>?>> DeviceSubscribers = new();
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, HashSet<Guid>> ConnectionDevices = new();
+
+    internal static IReadOnlyList<string> CollectStaleConnectionsForDevice(Guid deviceId, Guid newCustomerId)
+    {
+        if (!DeviceSubscribers.TryGetValue(deviceId, out var conns))
+        {
+            return Array.Empty<string>();
+        }
+
+        var evicted = new List<string>();
+        foreach (var kv in conns)
+        {
+            if (kv.Value is not null && !kv.Value.Contains(newCustomerId))
+            {
+                evicted.Add(kv.Key);
+                conns.TryRemove(kv.Key, out _);
+            }
+        }
+
+        return evicted;
+    }
+
+    private static void TrackDeviceSubscription(string connectionId, Guid deviceId, IReadOnlyCollection<Guid>? allowedSubtreeIds)
+    {
+        HashSet<Guid>? allowedSet = allowedSubtreeIds is null ? null : new HashSet<Guid>(allowedSubtreeIds);
+        var conns = DeviceSubscribers.GetOrAdd(deviceId, _ => new());
+        conns[connectionId] = allowedSet;
+        var devs = ConnectionDevices.GetOrAdd(connectionId, _ => new HashSet<Guid>());
+        lock (devs)
+        {
+            devs.Add(deviceId);
+        }
+    }
+
+    private static void UntrackDeviceSubscription(string connectionId, Guid deviceId)
+    {
+        if (DeviceSubscribers.TryGetValue(deviceId, out var conns))
+        {
+            conns.TryRemove(connectionId, out _);
+        }
+        if (ConnectionDevices.TryGetValue(connectionId, out var devs))
+        {
+            lock (devs)
+            {
+                devs.Remove(deviceId);
+            }
+        }
+    }
+
+    public override Task OnDisconnectedAsync(Exception? exception)
+    {
+        if (ConnectionDevices.TryRemove(Context.ConnectionId, out var devs))
+        {
+            List<Guid> snapshot;
+            lock (devs)
+            {
+                snapshot = devs.ToList();
+            }
+            foreach (var devId in snapshot)
+            {
+                if (DeviceSubscribers.TryGetValue(devId, out var conns))
+                {
+                    conns.TryRemove(Context.ConnectionId, out _);
+                }
+            }
+        }
+        _logger.LogInformation("SignalR client disconnected: {ConnectionId}", Context.ConnectionId);
+        return base.OnDisconnectedAsync(exception);
+    }
+
     private readonly IDeviceRepository _deviceRepository;
     private readonly ILogger<FleetHub> _logger;
     private readonly ITenantContext? _tenantContext;
@@ -48,6 +120,7 @@ public sealed class FleetHub : Hub
                 foreach (var dev in visibleDevices)
                 {
                     await Groups.AddToGroupAsync(Context.ConnectionId, $"device_{dev.Id}", Context.ConnectionAborted);
+                    TrackDeviceSubscription(Context.ConnectionId, dev.Id, _tenantContext?.CustomerSubtreeIds);
                 }
             }
             _logger.LogInformation(
@@ -134,6 +207,7 @@ public sealed class FleetHub : Hub
 
         string groupName = $"device_{parsedDeviceId}";
         await Groups.AddToGroupAsync(Context.ConnectionId, groupName);
+        TrackDeviceSubscription(Context.ConnectionId, parsedDeviceId, isSubCustomer ? _tenantContext?.CustomerSubtreeIds : null);
         _logger.LogInformation("Client {ConnectionId} (Tenant {Tenant}) subscribed to live device {GroupName}", Context.ConnectionId, userTenantId, groupName);
     }
 
@@ -146,6 +220,7 @@ public sealed class FleetHub : Hub
 
         string groupName = $"device_{parsed}";
         await Groups.RemoveFromGroupAsync(Context.ConnectionId, groupName);
+        UntrackDeviceSubscription(Context.ConnectionId, parsed);
         _logger.LogInformation("Client {ConnectionId} unsubscribed from live device {GroupName}", Context.ConnectionId, groupName);
     }
 
@@ -153,12 +228,6 @@ public sealed class FleetHub : Hub
     {
         _logger.LogInformation("SignalR client connected: {ConnectionId}", Context.ConnectionId);
         return base.OnConnectedAsync();
-    }
-
-    public override Task OnDisconnectedAsync(Exception? exception)
-    {
-        _logger.LogInformation("SignalR client disconnected: {ConnectionId}", Context.ConnectionId);
-        return base.OnDisconnectedAsync(exception);
     }
 
     private Guid? GetUserTenantId()

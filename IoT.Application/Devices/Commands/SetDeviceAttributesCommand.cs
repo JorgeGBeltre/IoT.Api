@@ -84,6 +84,13 @@ public sealed class SetDeviceAttributesCommandHandler : IRequestHandler<SetDevic
                 return Result.Failure(new Error(
                     "Attributes.ValueTooLarge", $"El valor del atributo '{k}' excede el máximo permitido de {maxValueLength} caracteres."));
             }
+
+            if (request.Scope == AttributeScope.Server && IsReservedServerKey(k))
+            {
+                return Result.Failure(new Error(
+                    "Attributes.ReservedServerKey",
+                    $"La clave de seguridad '{k}' está reservada al flujo de aprovisionamiento y no puede modificarse manualmente."));
+            }
         }
 
         // Carga SCOPED (RLS + EF por subárbol): un dispositivo fuera del subárbol/tenant de la sesión
@@ -140,6 +147,14 @@ public sealed class SetDeviceAttributesCommandHandler : IRequestHandler<SetDevic
         }
 
         return Result.Success();
+    }
+
+    public static bool IsReservedServerKey(string key)
+    {
+        var normalized = key.Trim().ToLowerInvariant();
+        return normalized is "device_key" or "devicekey" or "bind_token" or "bindtoken"
+            or "ota_hmac_key" or "otahmackey" or "mqtt_api_key" or "api_key" or "apikey"
+            or "pairing_mode";
     }
 
     public static bool ContainsActuationAttribute(IReadOnlyDictionary<string, string?> attributes)

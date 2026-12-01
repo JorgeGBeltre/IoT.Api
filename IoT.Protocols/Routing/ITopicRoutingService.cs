@@ -13,6 +13,7 @@ public interface ITopicRoutingService
     string? BuildCommandPayload(string? profileIdOrModel, string commandName, string? payloadJson = null);
 
     string BuildAttributeTopic(string? profileIdOrModel, string chipId, Guid? tenantId = null);
+    IDeviceProfile? ResolveProfile(string? profileIdOrModel);
     IReadOnlyList<string> GetAllTelemetrySubscriptionPatterns();
     TimeSpan GetDefaultCommandExpiry(string? profileIdOrModel = null);
 }
@@ -58,7 +59,7 @@ public sealed class TopicRoutingService : ITopicRoutingService
             .Replace("{tenantId}", tenantId?.ToString() ?? string.Empty, StringComparison.OrdinalIgnoreCase);
     }
 
-    private IDeviceProfile? ResolveProfile(string? profileIdOrModel)
+    public IDeviceProfile? ResolveProfile(string? profileIdOrModel)
     {
         if (string.IsNullOrWhiteSpace(profileIdOrModel))
         {
@@ -88,16 +89,27 @@ public sealed class TopicRoutingService : ITopicRoutingService
         }
 
         if (lower.Contains("validator", StringComparison.Ordinal) ||
+            lower.Contains("ticket", StringComparison.Ordinal) ||
             lower.Contains("fligo", StringComparison.Ordinal) ||
             lower.Contains("toour", StringComparison.Ordinal))
         {
-            return _registry.GetProfile("ticket-validator");
+            return _registry.GetProfile("ticket-validator-v1");
         }
 
         if (lower.Contains("glp", StringComparison.Ordinal) ||
             lower.Contains("pressure", StringComparison.Ordinal))
         {
-            return _registry.GetProfile("glp-pressure-sensor");
+            return _registry.GetProfile("pressure-level-sensor-v1");
+        }
+
+        if (lower.Contains("access", StringComparison.Ordinal))
+        {
+            return _registry.GetProfile("access-control-v1");
+        }
+
+        if (lower.Contains("mqttv5", StringComparison.Ordinal))
+        {
+            return _registry.GetProfile("mqttv5-json");
         }
 
         return null;
@@ -111,10 +123,11 @@ public sealed class TopicRoutingService : ITopicRoutingService
         {
             foreach (var topicPattern in profile.TelemetryTopicPatterns)
             {
-                // Convert route placeholders like {deviceId} to MQTT single-level wildcard '+'
+                // Convert route placeholders like {deviceId} and {channel} to MQTT single-level wildcard '+'
                 string mqttTopic = topicPattern
                     .Replace("{deviceId}", "+", StringComparison.OrdinalIgnoreCase)
-                    .Replace("{tenantId}", "+", StringComparison.OrdinalIgnoreCase);
+                    .Replace("{tenantId}", "+", StringComparison.OrdinalIgnoreCase)
+                    .Replace("{channel}", "+", StringComparison.OrdinalIgnoreCase);
 
                 patterns.Add(mqttTopic);
             }

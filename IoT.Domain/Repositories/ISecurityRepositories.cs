@@ -31,6 +31,8 @@ public interface IOtpRepository
     Task<OtpCode?> GetActiveOtpAsync(Guid tenantId, string email, OtpPurpose purpose, CancellationToken cancellationToken = default);
     Task AddResetTokenAsync(PasswordResetToken token, CancellationToken cancellationToken = default);
     Task<PasswordResetToken?> GetActiveResetTokenAsync(Guid tenantId, Guid userId, CancellationToken cancellationToken = default);
+    Task RevokeActiveResetTokensAsync(Guid tenantId, Guid userId, CancellationToken cancellationToken = default)
+        => Task.CompletedTask;
 }
 
 public interface IAuditLogRepository

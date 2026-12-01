@@ -23,41 +23,50 @@ public sealed class CreateDeviceCommandHandler : IRequestHandler<CreateDeviceCom
     private readonly ITenantContext _tenantContext;
     private readonly IUnitOfWork _unitOfWork;
     private readonly IUnlinkedDeviceRegistry? _unlinkedDeviceRegistry;
+    private readonly IDeviceAttributeRepository? _attributeRepository;
 
     public CreateDeviceCommandHandler(
         IDeviceRepository deviceRepository,
         ICustomerRepository customerRepository,
         ITenantContext tenantContext,
         IUnitOfWork unitOfWork,
-        IUnlinkedDeviceRegistry? unlinkedDeviceRegistry = null)
+        IUnlinkedDeviceRegistry? unlinkedDeviceRegistry = null,
+        IDeviceAttributeRepository? attributeRepository = null)
     {
         _deviceRepository = deviceRepository;
         _customerRepository = customerRepository;
         _tenantContext = tenantContext;
         _unitOfWork = unitOfWork;
         _unlinkedDeviceRegistry = unlinkedDeviceRegistry;
+        _attributeRepository = attributeRepository;
     }
 
     public async Task<Result<Guid>> Handle(CreateDeviceCommand request, CancellationToken cancellationToken)
     {
-        var existing = await _deviceRepository.GetByChipIdAsync(request.TenantId, request.ChipId, cancellationToken);
+        string normalizedChipId = ProvisionDeviceCommandHandler.NormalizeChipIdentifier(request.ChipId);
+        if (string.IsNullOrWhiteSpace(normalizedChipId))
+        {
+            return Result<Guid>.Failure(new Error("Device.InvalidChipId", "ChipId is required."));
+        }
+
+        var existing = await _deviceRepository.GetByChipIdAsync(request.TenantId, normalizedChipId, cancellationToken);
         if (existing is not null)
         {
-            return Result<Guid>.Failure(new Error("Device.AlreadyExists", $"Device with ChipId '{request.ChipId}' already exists in tenant."));
+            return Result<Guid>.Failure(new Error("Device.AlreadyExists", $"Device with ChipId '{normalizedChipId}' already exists in tenant."));
         }
 
         // Unicidad GLOBAL del ChipId/IMEI: para dispositivos sin JWT (TCP/HTTP) la única
         // identidad es el IMEI, por lo que no puede repetirse entre tenants (evita fuga y
         // DoS cross-tenant en la adopción). El índice único global en BD respalda esto.
-        if (await _deviceRepository.ExistsByChipIdGlobalAsync(request.ChipId, cancellationToken))
+        if (await _deviceRepository.ExistsByChipIdGlobalAsync(normalizedChipId, cancellationToken))
         {
-            return Result<Guid>.Failure(new Error("Device.ChipIdTaken", $"ChipId '{request.ChipId}' ya está registrado en la plataforma."));
+            return Result<Guid>.Failure(new Error("Device.ChipIdTaken", $"ChipId '{normalizedChipId}' ya está registrado en la plataforma."));
         }
 
         var createResult = Device.Create(
             request.TenantId,
-            request.ChipId,
-            request.MacAddress,
+            normalizedChipId,
+            string.IsNullOrWhiteSpace(request.MacAddress) ? normalizedChipId : request.MacAddress,
             request.Name,
             request.Model,
             request.Manufacturer);
@@ -93,6 +102,15 @@ public sealed class CreateDeviceCommandHandler : IRequestHandler<CreateDeviceCom
         }
 
         await _deviceRepository.AddAsync(device, cancellationToken);
+        if (_attributeRepository is not null)
+        {
+            await _attributeRepository.UpsertAsync(
+                device.TenantId, device.Id, AttributeScope.Server, "device_key", Guid.NewGuid().ToString("D"), cancellationToken);
+            await _attributeRepository.UpsertAsync(
+                device.TenantId, device.Id, AttributeScope.Server, "bind_token", $"bt_{Guid.NewGuid():N}"[..19], cancellationToken);
+            await _attributeRepository.UpsertAsync(
+                device.TenantId, device.Id, AttributeScope.Server, "ota_hmac_key", ProvisionDeviceCommandHandler.MintOtaHmacKeyHex(), cancellationToken);
+        }
         await _unitOfWork.SaveChangesAsync(cancellationToken);
         if (_unlinkedDeviceRegistry is not null)
         {

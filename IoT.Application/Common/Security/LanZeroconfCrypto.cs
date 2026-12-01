@@ -96,8 +96,63 @@ public static class LanZeroconfCrypto
     }
 
     /// <summary>
-    /// Construye el sobre JSON completo cifrado con AES-128-CBC listo para enviar por HTTP POST
-    /// a <c>http://&lt;ip&gt;:8081/zeroconf/*</c>.
+    /// Deriva una subclave independiente de 256 bits para autenticar sobres LAN Zeroconf (<c>HMAC-SHA256</c>)
+    /// sin reutilizar la clave de cifrado <c>AES-128-CBC</c>.
+    /// </summary>
+    public static byte[] DeriveMacKey(string deviceKey)
+    {
+        if (string.IsNullOrWhiteSpace(deviceKey))
+            throw new ArgumentException("El deviceKey es obligatorio para derivar la subclave MAC.", nameof(deviceKey));
+
+        return SHA256.HashData(Encoding.UTF8.GetBytes("zeroconf-mac-v2:" + deviceKey.Trim()));
+    }
+
+    public static string NormalizeZeroconfEndpoint(string? endpoint)
+    {
+        string raw = string.IsNullOrWhiteSpace(endpoint) ? "/zeroconf/config" : endpoint.Trim();
+        if (!raw.StartsWith('/'))
+        {
+            raw = raw.StartsWith("zeroconf/", StringComparison.OrdinalIgnoreCase)
+                ? "/" + raw
+                : "/zeroconf/" + raw;
+        }
+        return raw.ToLowerInvariant();
+    }
+
+    public static string ComputeEnvelopeSignatureHex(
+        string deviceKey,
+        string? endpoint,
+        string sequence,
+        string ivBase64,
+        string dataBase64)
+    {
+        byte[] macKey = DeriveMacKey(deviceKey);
+        string canonical = $"{NormalizeZeroconfEndpoint(endpoint)}\n{sequence.Trim()}\n{ivBase64.Trim()}\n{dataBase64.Trim()}";
+        byte[] tag = HMACSHA256.HashData(macKey, Encoding.UTF8.GetBytes(canonical));
+        return Convert.ToHexString(tag).ToLowerInvariant();
+    }
+
+    public static bool VerifyEnvelopeSignature(
+        string deviceKey,
+        string? endpoint,
+        string sequence,
+        string ivBase64,
+        string dataBase64,
+        string? providedSigHex)
+    {
+        if (string.IsNullOrWhiteSpace(providedSigHex))
+            return false;
+
+        string expectedHex = ComputeEnvelopeSignatureHex(deviceKey, endpoint, sequence, ivBase64, dataBase64);
+        byte[] a = Encoding.ASCII.GetBytes(providedSigHex.Trim().ToLowerInvariant());
+        byte[] b = Encoding.ASCII.GetBytes(expectedHex);
+        return a.Length == b.Length && CryptographicOperations.FixedTimeEquals(a, b);
+    }
+
+    /// <summary>
+    /// Construye el sobre JSON completo cifrado con AES-128-CBC + etiqueta <c>HMAC-SHA256</c> (<c>sig</c>)
+    /// listo para enviar por HTTP POST a <c>http://&lt;ip&gt;:8081/zeroconf/*</c>.
+    /// Nunca expone credenciales cloud (<c>dvk_...</c>) en <c>selfApikey</c>.
     /// </summary>
     public static string BuildEncryptedEnvelopeJson(
         string plainJsonData,
@@ -105,19 +160,22 @@ public static class LanZeroconfCrypto
         string deviceId,
         string? selfApikey = null,
         long? sequence = null,
-        byte[]? customIv = null)
+        byte[]? customIv = null,
+        string? endpoint = "/zeroconf/config")
     {
         var (ivB64, dataB64) = EncryptPayload(plainJsonData, deviceKey, customIv);
         string seq = (sequence ?? DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()).ToString();
+        string sigHex = ComputeEnvelopeSignatureHex(deviceKey, endpoint, seq, ivB64, dataB64);
 
         var envelope = new Dictionary<string, object?>
         {
             ["sequence"] = seq,
             ["deviceid"] = deviceId,
-            ["selfApikey"] = string.IsNullOrWhiteSpace(selfApikey) ? "00000000-0000-0000-0000-000000000000" : selfApikey,
+            ["selfApikey"] = "00000000-0000-0000-0000-000000000000",
             ["iv"] = ivB64,
             ["encrypt"] = true,
-            ["data"] = dataB64
+            ["data"] = dataB64,
+            ["sig"] = sigHex
         };
 
         return JsonSerializer.Serialize(envelope);

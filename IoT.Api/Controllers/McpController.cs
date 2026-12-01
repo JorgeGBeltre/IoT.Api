@@ -122,7 +122,7 @@ public sealed class McpController : ControllerBase
         catch (Exception ex)
         {
             _logger.LogError(ex, "Error procesando petición MCP JSON-RPC {Method}", request.Method);
-            return Ok(BuildErrorResponse(request.Id, -32603, ex.Message));
+            return Ok(BuildErrorResponse(request.Id, -32603, "Internal error while processing MCP request."));
         }
     }
 
@@ -225,7 +225,12 @@ public sealed class McpController : ControllerBase
                     payloadJson = pjProp.GetString();
                 }
 
-                var result = await _mcpFleetService.SendDeviceCommandAsync(tenantId, deviceGuid, commandName, payloadJson, cancellationToken);
+                string? requestedBy = User.Identity?.Name
+                    ?? User.FindFirst(System.Security.Claims.ClaimTypes.NameIdentifier)?.Value
+                    ?? User.FindFirst("sub")?.Value;
+                _mcpFleetService.SetCurrentActor(requestedBy);
+                var result = await _mcpFleetService.SendDeviceCommandAsync(
+                    tenantId, deviceGuid, commandName, payloadJson, cancellationToken);
                 if (result.IsFailure)
                 {
                     return BuildMcpToolResult($"Fallo al despachar comando: {result.Error.Message}", isError: true);

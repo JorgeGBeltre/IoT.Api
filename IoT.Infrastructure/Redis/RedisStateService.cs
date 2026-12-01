@@ -142,4 +142,20 @@ public sealed class RedisStateService : IRedisStateService
             return false;
         }
     }
+
+    public async Task RemoveDeviceStateAsync(Guid tenantId, Guid deviceId, CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            string latestKey = $"gps:tenant:{tenantId}:unit:{deviceId}:latest";
+            string stateVerKey = $"statever:tenant:{tenantId}:unit:{deviceId}";
+            string setKey = $"gps:tenant:{tenantId}:units";
+            await _db.KeyDeleteAsync(new RedisKey[] { latestKey, stateVerKey });
+            await _db.SetRemoveAsync(setKey, deviceId.ToString());
+        }
+        catch
+        {
+            // Best-effort cache cleanup
+        }
+    }
 }

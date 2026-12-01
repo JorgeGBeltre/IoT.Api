@@ -116,21 +116,34 @@ public sealed class TelemetryRetentionService : ITelemetryRetentionService
         int deletedTokens = 0;
         if (_context != null)
         {
-            var expiredOtps = await _context.OtpCodes
+            var otpsQuery = _context.OtpCodes
                 .IgnoreQueryFilters()
-                .Where(o => o.ExpirationUtc < tokensCutoff || o.IsUsed)
-                .ToListAsync(cancellationToken);
+                .Where(o => o.ExpirationUtc < tokensCutoff || o.IsUsed);
 
-            var expiredResetTokens = await _context.PasswordResetTokens
+            var resetsQuery = _context.PasswordResetTokens
                 .IgnoreQueryFilters()
-                .Where(r => r.ExpirationUtc < tokensCutoff || r.IsUsed)
-                .ToListAsync(cancellationToken);
+                .Where(r => r.ExpirationUtc < tokensCutoff || r.IsUsed);
 
-            deletedTokens = expiredOtps.Count + expiredResetTokens.Count;
-            if (expiredOtps.Count > 0) _context.OtpCodes.RemoveRange(expiredOtps);
-            if (expiredResetTokens.Count > 0) _context.PasswordResetTokens.RemoveRange(expiredResetTokens);
+            try
+            {
+                deletedTokens = await otpsQuery.ExecuteDeleteAsync(cancellationToken)
+                              + await resetsQuery.ExecuteDeleteAsync(cancellationToken);
+            }
+            catch (InvalidOperationException)
+            {
+                // Fallback for InMemory provider in test environments
+                var expiredOtps = await otpsQuery.ToListAsync(cancellationToken);
+                var expiredResetTokens = await resetsQuery.ToListAsync(cancellationToken);
 
-            await _context.SaveChangesAsync(cancellationToken);
+                deletedTokens = expiredOtps.Count + expiredResetTokens.Count;
+                if (expiredOtps.Count > 0) _context.OtpCodes.RemoveRange(expiredOtps);
+                if (expiredResetTokens.Count > 0) _context.PasswordResetTokens.RemoveRange(expiredResetTokens);
+
+                if (deletedTokens > 0)
+                {
+                    await _context.SaveChangesAsync(cancellationToken);
+                }
+            }
         }
 
         _logger.LogInformation("Retention purge complete: {DeletedPos} positions, {DeletedTel} telemetry records, {DeletedCmd} closed commands, {DeletedTok} expired tokens removed.",

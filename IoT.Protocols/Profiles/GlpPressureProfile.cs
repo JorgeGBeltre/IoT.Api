@@ -18,8 +18,7 @@ public sealed class GlpPressureProfile : IDeviceProfile
     public IReadOnlyList<CapabilityType> SupportedCapabilities { get; } =
     [
         CapabilityType.LevelTelemetry,
-        CapabilityType.Pressure,
-        CapabilityType.Gps
+        CapabilityType.Pressure
     ];
 
     public IReadOnlyList<string> TelemetryTopicPatterns { get; } =
@@ -29,6 +28,7 @@ public sealed class GlpPressureProfile : IDeviceProfile
     ];
 
     public string CommandTopicPattern => "glp/config/{deviceId}";
+    public string? AttributeTopicPattern => "glp/config/{deviceId}";
 
     public IDeviceProtocolAdapter Adapter { get; }
 

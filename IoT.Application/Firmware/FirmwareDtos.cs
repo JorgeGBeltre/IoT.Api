@@ -45,6 +45,8 @@ public sealed record DeviceFirmwareAvailabilityDto(
 public sealed class StartDeviceOtaRequest
 {
     public string FirmwareVersion { get; set; } = string.Empty;
+    public int? ChunkSizeBytes { get; set; }
+    public int? ChunkDelayMs { get; set; }
 }
 
 public sealed class StartGroupOtaRequest

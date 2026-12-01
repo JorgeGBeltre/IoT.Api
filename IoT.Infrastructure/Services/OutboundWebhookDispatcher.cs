@@ -120,7 +120,7 @@ public sealed class OutboundWebhookDispatcher : IOutboundWebhookDispatcher
             request.Headers.Add("X-IoT-TenantId", tenantId.ToString());
             request.Headers.Add("X-IoT-Timestamp", DateTime.UtcNow.ToString("O"));
 
-            var response = await client.SendAsync(request, cancellationToken);
+            using var response = await client.SendAsync(request, cancellationToken);
             if (!response.IsSuccessStatusCode)
             {
                 _logger.LogWarning("Webhook dispatch to {Url} failed with status {StatusCode} for tenant {TenantId} event {EventType}",

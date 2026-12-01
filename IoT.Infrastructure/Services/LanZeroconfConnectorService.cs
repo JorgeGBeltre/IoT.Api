@@ -74,14 +74,25 @@ public sealed class LanZeroconfConnectorService : ILanZeroconfConnectorService
         }
 
         string trimmed = host.Trim();
-        if (trimmed.Contains('/') || trimmed.Contains(':') || trimmed.Contains('@') || trimmed.Contains(' '))
+        if (trimmed.IndexOfAny(['/', '\\', ':', '@', ' ', '?', '#', '%']) >= 0)
         {
-            return Result.Failure(new Error("LanConnector.InvalidHost", "El host local no debe incluir esquema, ruta ni credenciales."));
+            return Result.Failure(new Error("LanConnector.InvalidHost", "El host local no debe incluir esquema, ruta, consulta ni credenciales."));
         }
 
-        // Permitir nombres mDNS .local (p.ej. VESIS_A1B2C3.local); ConnectCallback valida la IP resuelta.
+        // Permitir nombres mDNS .local estrictamente RFC 1123 (sólo si LanConnector:AllowMdnsHosts=true); ConnectCallback valida la IP resuelta.
         if (trimmed.EndsWith(".local", StringComparison.OrdinalIgnoreCase) && trimmed.Length <= 64)
         {
+            if (_configuration != null && !_configuration.GetValue<bool>("LanConnector:AllowMdnsHosts", false))
+            {
+                return Result.Failure(new Error("LanConnector.MdnsDisabled", "La resolución de nombres mDNS '.local' está deshabilitada."));
+            }
+
+            string label = trimmed[..^".local".Length];
+            if (!IsValidMdnsHostnameLabel(label))
+            {
+                return Result.Failure(new Error("LanConnector.InvalidHost", "El nombre mDNS '.local' contiene caracteres inválidos."));
+            }
+
             return Result.Success();
         }
 
@@ -126,9 +137,52 @@ public sealed class LanZeroconfConnectorService : ILanZeroconfConnectorService
             if (allowedPrefixes is { Length: > 0 })
             {
                 string ipText = ip.ToString();
-                return allowedPrefixes.Any(p =>
-                    !string.IsNullOrWhiteSpace(p) &&
-                    ipText.StartsWith(p.Trim(), StringComparison.Ordinal));
+                return allowedPrefixes.Any(p => MatchesAllowedIpOrPrefix(ip, ipText, p));
+            }
+        }
+
+        return true;
+    }
+
+    private static bool MatchesAllowedIpOrPrefix(IPAddress ip, string ipText, string? rule)
+    {
+        if (string.IsNullOrWhiteSpace(rule))
+        {
+            return false;
+        }
+
+        string trimmed = rule.Trim();
+        if (IPNetwork.TryParse(trimmed, out var network))
+        {
+            return network.Contains(ip);
+        }
+
+        if (IPAddress.TryParse(trimmed, out var exactIp))
+        {
+            return ip.Equals(exactIp);
+        }
+
+        string prefixWithDot = trimmed.EndsWith('.') ? trimmed : trimmed + ".";
+        return ipText.StartsWith(prefixWithDot, StringComparison.Ordinal);
+    }
+
+    private static bool IsValidMdnsHostnameLabel(string label)
+    {
+        if (string.IsNullOrEmpty(label) || label.Length > 63 || label.StartsWith('-') || label.EndsWith('-'))
+        {
+            return false;
+        }
+
+        foreach (char c in label)
+        {
+            bool ok = (c >= 'a' && c <= 'z') ||
+                      (c >= 'A' && c <= 'Z') ||
+                      (c >= '0' && c <= '9') ||
+                      c == '-' ||
+                      c == '_';
+            if (!ok)
+            {
+                return false;
             }
         }
 
@@ -253,7 +307,8 @@ public sealed class LanZeroconfConnectorService : ILanZeroconfConnectorService
                 requestBody = LanZeroconfCrypto.BuildEncryptedEnvelopeJson(
                     normalizedData,
                     deviceKey,
-                    deviceId ?? string.Empty);
+                    deviceId ?? string.Empty,
+                    endpoint: $"/zeroconf/{cleanEndpoint.ToLowerInvariant()}");
             }
             else
             {

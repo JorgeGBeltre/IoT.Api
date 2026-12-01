@@ -25,6 +25,8 @@ public sealed class DeleteDeviceCommandHandler : IRequestHandler<DeleteDeviceCom
     private readonly IMqttPeerEndpointRegistry? _peerEndpointRegistry;
     private readonly IUnlinkedDeviceRegistry? _unlinkedDeviceRegistry;
     private readonly IFleetNotificationService? _notificationService;
+    private readonly ITcpCommandGateway? _tcpCommandGateway;
+    private readonly IStateCacheService? _stateCache;
 
     public DeleteDeviceCommandHandler(
         IDeviceRepository deviceRepository,
@@ -36,7 +38,9 @@ public sealed class DeleteDeviceCommandHandler : IRequestHandler<DeleteDeviceCom
         IMqttClientMap? mqttClientMap = null,
         IMqttPeerEndpointRegistry? peerEndpointRegistry = null,
         IUnlinkedDeviceRegistry? unlinkedDeviceRegistry = null,
-        IFleetNotificationService? notificationService = null)
+        IFleetNotificationService? notificationService = null,
+        ITcpCommandGateway? tcpCommandGateway = null,
+        IStateCacheService? stateCache = null)
     {
         _deviceRepository = deviceRepository;
         _unitOfWork = unitOfWork;
@@ -48,6 +52,8 @@ public sealed class DeleteDeviceCommandHandler : IRequestHandler<DeleteDeviceCom
         _peerEndpointRegistry = peerEndpointRegistry;
         _unlinkedDeviceRegistry = unlinkedDeviceRegistry;
         _notificationService = notificationService;
+        _tcpCommandGateway = tcpCommandGateway;
+        _stateCache = stateCache;
     }
 
     public async Task<Result> Handle(DeleteDeviceCommand request, CancellationToken cancellationToken)
@@ -71,7 +77,9 @@ public sealed class DeleteDeviceCommandHandler : IRequestHandler<DeleteDeviceCom
             _unlinkedDeviceRegistry,
             _notificationService,
             allowTransportFlushDelay: _mqttClientMap is not null && _sessionRevoker is not null,
-            cancellationToken);
+            cancellationToken,
+            _tcpCommandGateway,
+            _stateCache);
 
         return result.IsSuccess ? Result.Success() : Result.Failure(result.Error);
     }

@@ -59,4 +59,9 @@ public interface IFleetNotificationService
         string status,
         DateTime timestamp,
         CancellationToken cancellationToken = default);
+
+    Task EvictStaleDeviceSubscribersAsync(
+        Guid deviceId,
+        Guid newCustomerId,
+        CancellationToken cancellationToken = default) => Task.CompletedTask;
 }

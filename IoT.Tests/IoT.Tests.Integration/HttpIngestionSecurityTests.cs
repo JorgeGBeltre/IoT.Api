@@ -375,6 +375,7 @@ public class HttpIngestionSecurityTests
             _apiKeyServiceMock.Object);
 
         controller.ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() };
+        var scopeFactoryMock = new Mock<IServiceScopeFactory>();
 
         var attrRepoMock = new Mock<IDeviceAttributeRepository>();
         var attrs = new List<DeviceAttribute>
@@ -394,10 +395,17 @@ public class HttpIngestionSecurityTests
         var serviceScopeMock = new Mock<IServiceScope>();
         serviceScopeMock.Setup(s => s.ServiceProvider).Returns(serviceProviderMock.Object);
 
-        var scopeFactoryMock = new Mock<IServiceScopeFactory>();
         scopeFactoryMock.Setup(sf => sf.CreateScope()).Returns(serviceScopeMock.Object);
 
-        // Act
+        // Act 1: Anonymous read against unkeyed device is rejected by default
+        var unauthResult = await controller.GetDeviceAttributes("HTTP-DEV-ATTR2", null, scopeFactoryMock.Object, CancellationToken.None);
+        unauthResult.Should().BeOfType<UnauthorizedObjectResult>();
+
+        // Act 2: Authenticated device with valid X-Device-Key receives Shared + Client, excluding Server
+        device.SetMqttApiKey("valid_hash_attr2", "fp_attr2", "admin");
+        _apiKeyServiceMock.Setup(s => s.Verify("valid_raw_key_attr2", "valid_hash_attr2")).Returns(true);
+        controller.ControllerContext.HttpContext.Request.Headers["X-Device-Key"] = "valid_raw_key_attr2";
+
         var result = await controller.GetDeviceAttributes("HTTP-DEV-ATTR2", null, scopeFactoryMock.Object, CancellationToken.None);
 
         // Assert

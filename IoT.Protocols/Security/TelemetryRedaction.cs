@@ -24,7 +24,10 @@ public static class TelemetryRedaction
         "password", "passwd", "contrasena", "contraseña", "secret", "token",
         "apikey", "api_key", "privatekey", "private_key", "credential",
         "authorization", "bearer", "psk", "passphrase",
-        "device_key", "devicekey", "ota_hmac_key", "otahmackey", "bind_token", "bindtoken"
+        "device_key", "devicekey", "ota_hmac_key", "otahmackey", "bind_token", "bindtoken",
+        "wifi_pass", "wifipass", "apn_pass", "apnpass", "mqtt_pass", "mqttpass", "pass_mqtt",
+        "wifi_pwd", "wifipwd", "apn_pwd", "apnpwd", "mqtt_pwd",
+        "sms_pin", "sim_pin", "admin_pin", "owner_pin", "auth_pin"
     };
 
     /// <summary>
@@ -45,6 +48,25 @@ public static class TelemetryRedaction
         {
             if (name.Contains(fragment, StringComparison.OrdinalIgnoreCase))
                 return true;
+        }
+
+        if (name.EndsWith("_pass", StringComparison.OrdinalIgnoreCase) ||
+            name.EndsWith("_pwd", StringComparison.OrdinalIgnoreCase) ||
+            name.StartsWith("pass_", StringComparison.OrdinalIgnoreCase) ||
+            name.StartsWith("pwd_", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (name.EndsWith("_pin", StringComparison.OrdinalIgnoreCase) &&
+            !name.Equals("gpio_pin", StringComparison.OrdinalIgnoreCase) &&
+            !name.EndsWith("gpio_pin", StringComparison.OrdinalIgnoreCase) &&
+            !name.Equals("relay_pin", StringComparison.OrdinalIgnoreCase) &&
+            !name.Equals("button_pin", StringComparison.OrdinalIgnoreCase) &&
+            !name.Equals("led_pin", StringComparison.OrdinalIgnoreCase) &&
+            !name.Equals("sensor_pin", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
         }
 
         return false;
@@ -102,6 +124,16 @@ public static class TelemetryRedaction
                     break;
                 }
             }
+        }
+        if (!mayContainSecret &&
+            (rawPayload.Contains("\\u", StringComparison.OrdinalIgnoreCase) ||
+             rawPayload.Contains("_pass", StringComparison.OrdinalIgnoreCase) ||
+             rawPayload.Contains("_pwd", StringComparison.OrdinalIgnoreCase) ||
+             rawPayload.Contains("pass_", StringComparison.OrdinalIgnoreCase) ||
+             rawPayload.Contains("pwd_", StringComparison.OrdinalIgnoreCase) ||
+             rawPayload.Contains("_pin", StringComparison.OrdinalIgnoreCase)))
+        {
+            mayContainSecret = true;
         }
         if (!mayContainSecret) return rawPayload;
 

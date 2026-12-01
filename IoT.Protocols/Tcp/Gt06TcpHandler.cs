@@ -308,7 +308,16 @@ public class Gt06TcpHandler : ITcpProtocolHandler
             return null;
         }
 
-        byte[] contentBytes = Encoding.ASCII.GetBytes(commandText);
+        string trimmed = commandText.Trim();
+        foreach (char ch in trimmed)
+        {
+            if (ch < 0x20 || ch > 0x7E)
+            {
+                return null;
+            }
+        }
+
+        byte[] contentBytes = Encoding.ASCII.GetBytes(trimmed);
         if (contentBytes.Length > 240)
         {
             return null;

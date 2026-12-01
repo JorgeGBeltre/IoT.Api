@@ -61,8 +61,16 @@ public sealed class GetDeviceAttributesQueryHandler
     private static IReadOnlyList<DeviceAttributeItemDto> ToItems(
         IReadOnlyList<DeviceAttribute> source, AttributeScope scope) =>
         source
-            .Where(a => a.Scope == scope && !(scope == AttributeScope.Server && SensitiveServerKeys.Contains(a.Key)))
+            .Where(a => a.Scope == scope &&
+                        !(scope == AttributeScope.Server &&
+                          (SensitiveServerKeys.Contains(a.Key) ||
+                           Commands.SetDeviceAttributesCommandHandler.IsReservedServerKey(a.Key))))
             .OrderBy(a => a.Key, StringComparer.Ordinal)
-            .Select(a => new DeviceAttributeItemDto(a.Key, a.Value, a.LastUpdatedAt))
+            .Select(a => new DeviceAttributeItemDto(
+                a.Key,
+                IoT.Protocols.Security.TelemetryRedaction.IsSecretName(a.Key)
+                    ? IoT.Protocols.Security.TelemetryRedaction.RedactedMarker
+                    : (IoT.Protocols.Security.TelemetryRedaction.RedactPayload(a.Value) ?? a.Value),
+                a.LastUpdatedAt))
             .ToList();
 }

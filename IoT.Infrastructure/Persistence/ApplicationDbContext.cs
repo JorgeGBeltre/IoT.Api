@@ -276,8 +276,13 @@ public class ApplicationDbContext : DbContext, IUnitOfWork
             builder.Property(u => u.PasswordHash).HasMaxLength(256).IsRequired();
             builder.Property(u => u.FullName).HasMaxLength(200).IsRequired();
             builder.Property(u => u.RoleName).HasMaxLength(50).IsRequired();
+            builder.Property(u => u.GoogleSubjectId).HasMaxLength(128);
             builder.HasIndex(u => new { u.TenantId, u.Username }).IsUnique();
             builder.HasIndex(u => new { u.TenantId, u.Email });
+            builder.HasIndex(u => u.GoogleSubjectId);
+            builder.HasIndex(u => new { u.TenantId, u.GoogleSubjectId })
+                .IsUnique()
+                .HasFilter("\"GoogleSubjectId\" IS NOT NULL");
 
             builder.HasOne(u => u.Role)
                 .WithMany(r => r.Users)

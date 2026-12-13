@@ -99,3 +99,17 @@ public interface IPermissionService
         Guid? roleId = null,
         CancellationToken cancellationToken = default);
 }
+
+public sealed record GoogleTokenPayload(
+    string Subject,
+    string Email,
+    string? Name);
+
+/// <summary>
+/// Valida tokens OIDC (<c>id_token</c>) emitidos por Google exigiendo firma criptográfica válida,
+/// audiencia autorizada (<c>Authentication:Google:ClientId</c>) y <c>email_verified == true</c>.
+/// </summary>
+public interface IGoogleTokenValidator
+{
+    Task<GoogleTokenPayload?> ValidateAsync(string idToken, CancellationToken cancellationToken = default);
+}

@@ -17,16 +17,39 @@ public sealed class AuthController : ControllerBase
 {
     private readonly IMediator _mediator;
     private readonly ITenantContext _tenantContext;
+    private readonly IConfiguration _configuration;
     private readonly ILogger<AuthController> _logger;
 
     public AuthController(
         IMediator mediator,
         ITenantContext tenantContext,
+        IConfiguration configuration,
         ILogger<AuthController> logger)
     {
         _mediator = mediator;
         _tenantContext = tenantContext;
+        _configuration = configuration;
         _logger = logger;
+    }
+
+    public sealed record PublicAuthConfigDto(bool GoogleEnabled, string? GoogleClientId);
+
+    [HttpGet("config")]
+    [AllowAnonymous]
+    public IActionResult GetAuthConfig()
+    {
+        var rawClientId = _configuration["Authentication:Google:ClientId"]?.Trim();
+        string? primaryClientId = null;
+        if (!string.IsNullOrWhiteSpace(rawClientId))
+        {
+            primaryClientId = rawClientId
+                .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .FirstOrDefault();
+        }
+
+        return Ok(new PublicAuthConfigDto(
+            GoogleEnabled: !string.IsNullOrWhiteSpace(primaryClientId),
+            GoogleClientId: primaryClientId));
     }
 
     public sealed record DemoTenantDto(Guid Id, string Name, string Code, string Description);
@@ -72,6 +95,44 @@ public sealed class AuthController : ControllerBase
 
         AppendSessionCookies(result.Value);
 
+        return Ok(result.Value);
+    }
+
+    public sealed record GoogleLoginDto(
+        string IdToken,
+        Guid? TenantId = null,
+        string? OrganizationName = null);
+
+    [HttpPost("google")]
+    [AllowAnonymous]
+    public async Task<IActionResult> GoogleLogin([FromBody] GoogleLoginDto request, CancellationToken cancellationToken)
+    {
+        var ip = HttpContext.Connection.RemoteIpAddress?.ToString();
+        var userAgent = Request.Headers.UserAgent.ToString();
+        var effectiveTenant = request.TenantId ?? (_tenantContext.TenantId != Guid.Empty ? _tenantContext.TenantId : null);
+
+        var result = await _mediator.Send(new GoogleLoginCommand(
+            request.IdToken,
+            effectiveTenant,
+            request.OrganizationName,
+            ip,
+            userAgent), cancellationToken);
+
+        if (result.IsFailure)
+        {
+            int status = result.Error.Code is "Auth.TenantRequired" or "Auth.GoogleAccountMismatch"
+                ? StatusCodes.Status409Conflict
+                : StatusCodes.Status401Unauthorized;
+
+            return StatusCode(status, new ProblemDetails
+            {
+                Title = "Error de autenticación con Google",
+                Detail = result.Error.Message,
+                Status = status
+            });
+        }
+
+        AppendSessionCookies(result.Value);
         return Ok(result.Value);
     }
 

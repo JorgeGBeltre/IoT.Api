@@ -81,6 +81,7 @@ public static class DependencyInjection
         // Security & Communication Services
         services.AddSingleton<IPasswordHasher, Security.BCryptPasswordHasher>();
         services.AddSingleton<IJwtTokenGenerator, Security.JwtTokenGenerator>();
+        services.AddSingleton<IGoogleTokenValidator, Security.GoogleTokenValidator>();
         services.AddSingleton<IDeviceApiKeyService, Security.DeviceApiKeyService>();
         services.AddSingleton<IMqttConnectionInfoProvider, Mqtt.MqttConnectionInfoProvider>();
         services.AddSingleton<IEmailService, Email.MailKitEmailService>();

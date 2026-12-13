@@ -22,6 +22,7 @@ public sealed class User : AggregateRoot<Guid>, ITenantScoped, ICustomerScoped
     public Guid? RoleId { get; private set; }
     public Role? Role { get; private set; }
     public string RoleName { get; private set; }
+    public string? GoogleSubjectId { get; private set; }
     public DateTime CreatedAt { get; private set; }
     public DateTime? UpdatedAt { get; private set; }
 
@@ -143,5 +144,39 @@ public sealed class User : AggregateRoot<Guid>, ITenantScoped, ICustomerScoped
     {
         CustomerId = customerId;
         UpdatedAt = DateTime.UtcNow;
+    }
+
+    /// <summary>
+    /// Vincula de forma inmutable el identificador <c>sub</c> verificado de Google OIDC a esta cuenta.
+    /// Rechaza intentos de sobrescribir un vínculo previo con una cuenta de Google distinta.
+    /// </summary>
+    public Result LinkGoogleIdentity(string googleSubjectId)
+    {
+        if (string.IsNullOrWhiteSpace(googleSubjectId))
+        {
+            return Result.Failure(new Error("User.InvalidGoogleSubject", "El identificador de cuenta de Google es obligatorio."));
+        }
+
+        string trimmed = googleSubjectId.Trim();
+        if (trimmed.Length > 128)
+        {
+            return Result.Failure(new Error("User.InvalidGoogleSubject", "El identificador de cuenta de Google excede la longitud permitida."));
+        }
+
+        if (!string.IsNullOrEmpty(GoogleSubjectId))
+        {
+            if (!string.Equals(GoogleSubjectId, trimmed, StringComparison.Ordinal))
+            {
+                return Result.Failure(new Error(
+                    "Auth.GoogleAccountMismatch",
+                    "Este correo ya se encuentra vinculado a una cuenta de Google diferente."));
+            }
+
+            return Result.Success();
+        }
+
+        GoogleSubjectId = trimmed;
+        UpdatedAt = DateTime.UtcNow;
+        return Result.Success();
     }
 }

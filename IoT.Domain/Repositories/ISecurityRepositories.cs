@@ -8,8 +8,14 @@ public interface IUserRepository
     Task<User?> GetByIdSystemAsync(Guid tenantId, Guid id, CancellationToken cancellationToken = default);
     Task<User?> GetByUsernameAsync(Guid tenantId, string username, CancellationToken cancellationToken = default);
     Task<User?> GetByEmailAsync(Guid tenantId, string email, CancellationToken cancellationToken = default);
+    Task<User?> GetByGoogleSubjectIdAsync(Guid tenantId, string googleSubjectId, CancellationToken cancellationToken = default)
+        => Task.FromResult<User?>(null);
     Task<User?> FindByUsernameOrEmailGlobalAsync(string identifier, CancellationToken cancellationToken = default);
     Task<IReadOnlyList<User>> FindCandidatesByUsernameOrEmailGlobalAsync(string identifier, int maxCount = 5, CancellationToken cancellationToken = default)
+        => Task.FromResult<IReadOnlyList<User>>(Array.Empty<User>());
+    Task<IReadOnlyList<User>> FindCandidatesByGoogleSubjectIdGlobalAsync(string googleSubjectId, int maxCount = 5, CancellationToken cancellationToken = default)
+        => Task.FromResult<IReadOnlyList<User>>(Array.Empty<User>());
+    Task<IReadOnlyList<User>> FindAllByEmailGlobalAsync(string email, int maxCount = 5, CancellationToken cancellationToken = default)
         => Task.FromResult<IReadOnlyList<User>>(Array.Empty<User>());
     Task<IReadOnlyList<User>> GetByTenantAsync(Guid tenantId, CancellationToken cancellationToken = default);
     Task AddAsync(User user, CancellationToken cancellationToken = default);

@@ -49,6 +49,15 @@ public sealed class UserRepository : IUserRepository
             .FirstOrDefaultAsync(u => u.TenantId == tenantId && u.Email.ToLower() == email.Trim().ToLower(), cancellationToken);
     }
 
+    public async Task<User?> GetByGoogleSubjectIdAsync(Guid tenantId, string googleSubjectId, CancellationToken cancellationToken = default)
+    {
+        var trimmed = googleSubjectId.Trim();
+        return await _context.Users
+            .IgnoreQueryFilters()
+            .Include(u => u.Role)
+            .FirstOrDefaultAsync(u => u.TenantId == tenantId && u.GoogleSubjectId == trimmed, cancellationToken);
+    }
+
     public async Task<User?> FindByUsernameOrEmailGlobalAsync(string identifier, CancellationToken cancellationToken = default)
     {
         var normalized = identifier.Trim().ToLower();
@@ -69,6 +78,33 @@ public sealed class UserRepository : IUserRepository
             .IgnoreQueryFilters()
             .Where(u => u.IsActive && (u.Username.ToLower() == normalized || u.Email.ToLower() == normalized))
             .OrderBy(u => u.MustChangePassword)
+            .ThenBy(u => u.CreatedAt)
+            .Take(Math.Clamp(maxCount, 1, 20))
+            .ToListAsync(cancellationToken);
+    }
+
+    public async Task<IReadOnlyList<User>> FindCandidatesByGoogleSubjectIdGlobalAsync(string googleSubjectId, int maxCount = 5, CancellationToken cancellationToken = default)
+    {
+        var trimmed = googleSubjectId.Trim();
+        return await _context.Users
+            .Include(u => u.Role)
+            .IgnoreQueryFilters()
+            .Where(u => u.GoogleSubjectId == trimmed)
+            .OrderByDescending(u => u.IsActive)
+            .ThenBy(u => u.CreatedAt)
+            .Take(Math.Clamp(maxCount, 1, 20))
+            .ToListAsync(cancellationToken);
+    }
+
+    public async Task<IReadOnlyList<User>> FindAllByEmailGlobalAsync(string email, int maxCount = 5, CancellationToken cancellationToken = default)
+    {
+        var normalized = email.Trim().ToLower();
+        return await _context.Users
+            .Include(u => u.Role)
+            .IgnoreQueryFilters()
+            .Where(u => u.Email.ToLower() == normalized)
+            .OrderByDescending(u => u.IsActive)
+            .ThenBy(u => u.MustChangePassword)
             .ThenBy(u => u.CreatedAt)
             .Take(Math.Clamp(maxCount, 1, 20))
             .ToListAsync(cancellationToken);

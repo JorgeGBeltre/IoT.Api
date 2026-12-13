@@ -8,6 +8,7 @@
 
   <ItemGroup>
     <PackageReference Include="BCrypt.Net-Next" Version="4.0.3" />
+    <PackageReference Include="Google.Apis.Auth" Version="1.75.0" />
     <!--
       MailKit 4.18.1 (última disponible) sigue reportando GHSA-9j88-vvj5-vhgr
       (severidad moderate). El advisory afecta a toda la familia 4.x sin

@@ -14,6 +14,7 @@ public static class DependencyInjection
         });
 
         services.AddSingleton<ICompositeProtocolAdapter>(_ => CompositeProtocolAdapter.CreateDefault());
+        services.AddScoped<Common.Interfaces.ISmartHomePlatformService, SmartHome.SmartHomePlatformService>();
 
         return services;
     }

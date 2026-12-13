@@ -149,8 +149,9 @@ public sealed class RedisStateService : IRedisStateService
         {
             string latestKey = $"gps:tenant:{tenantId}:unit:{deviceId}:latest";
             string stateVerKey = $"statever:tenant:{tenantId}:unit:{deviceId}";
+            string shadowKey = BuildShadowKey(tenantId, deviceId);
             string setKey = $"gps:tenant:{tenantId}:units";
-            await _db.KeyDeleteAsync(new RedisKey[] { latestKey, stateVerKey });
+            await _db.KeyDeleteAsync(new RedisKey[] { latestKey, stateVerKey, shadowKey });
             await _db.SetRemoveAsync(setKey, deviceId.ToString());
         }
         catch
@@ -158,4 +159,98 @@ public sealed class RedisStateService : IRedisStateService
             // Best-effort cache cleanup
         }
     }
+
+    public async Task<IReadOnlyDictionary<string, double>> UpdateDeviceMetricsShadowAsync(
+        Guid tenantId,
+        Guid deviceId,
+        IReadOnlyDictionary<string, double> numericMetrics,
+        DateTime recordedAtUtc,
+        CancellationToken cancellationToken = default)
+    {
+        var deltas = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
+        if (numericMetrics is null || numericMetrics.Count == 0)
+        {
+            return deltas;
+        }
+
+        string shadowKey = BuildShadowKey(tenantId, deviceId);
+        try
+        {
+            var existingEntries = await _db.HashGetAllAsync(shadowKey);
+            var existingMap = new Dictionary<string, double>(existingEntries.Length, StringComparer.OrdinalIgnoreCase);
+            foreach (var entry in existingEntries)
+            {
+                string field = entry.Name.ToString();
+                if (!field.StartsWith("__", StringComparison.Ordinal) &&
+                    double.TryParse(entry.Value.ToString(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double parsed))
+                {
+                    existingMap[field] = parsed;
+                }
+            }
+
+            var updates = new List<HashEntry>(numericMetrics.Count + 1);
+            foreach (var (metricKey, value) in numericMetrics)
+            {
+                if (string.IsNullOrWhiteSpace(metricKey) || !double.IsFinite(value))
+                {
+                    continue;
+                }
+
+                if (!existingMap.TryGetValue(metricKey, out double prevVal) || Math.Abs(prevVal - value) > 0.0005d)
+                {
+                    deltas[metricKey] = value;
+                }
+
+                updates.Add(new HashEntry(metricKey, value.ToString("G17", System.Globalization.CultureInfo.InvariantCulture)));
+            }
+
+            if (updates.Count > 0)
+            {
+                updates.Add(new HashEntry("__updated_ticks", recordedAtUtc.ToUniversalTime().Ticks));
+                await _db.HashSetAsync(shadowKey, updates.ToArray());
+                await _db.KeyExpireAsync(shadowKey, TimeSpan.FromDays(30));
+            }
+        }
+        catch
+        {
+            // Best-effort Redis shadow update; PostgreSQL remains durable source of truth.
+        }
+
+        return deltas;
+    }
+
+    public async Task<IReadOnlyDictionary<string, double>?> GetDeviceMetricsShadowAsync(
+        Guid tenantId,
+        Guid deviceId,
+        CancellationToken cancellationToken = default)
+    {
+        string shadowKey = BuildShadowKey(tenantId, deviceId);
+        try
+        {
+            var entries = await _db.HashGetAllAsync(shadowKey);
+            if (entries is null || entries.Length == 0)
+            {
+                return null;
+            }
+
+            var map = new Dictionary<string, double>(entries.Length, StringComparer.OrdinalIgnoreCase);
+            foreach (var entry in entries)
+            {
+                string field = entry.Name.ToString();
+                if (!field.StartsWith("__", StringComparison.Ordinal) &&
+                    double.TryParse(entry.Value.ToString(), System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double val))
+                {
+                    map[field] = val;
+                }
+            }
+
+            return map.Count > 0 ? map : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static string BuildShadowKey(Guid tenantId, Guid deviceId) => $"iot:shadow:{tenantId}:{deviceId}";
 }

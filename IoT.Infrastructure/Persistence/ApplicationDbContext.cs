@@ -84,6 +84,11 @@ public class ApplicationDbContext : DbContext, IUnitOfWork
     public DbSet<FirmwareVersionRecord> FirmwareVersionRecords => Set<FirmwareVersionRecord>();
     public DbSet<ProtocolConverterScript> ProtocolConverterScripts => Set<ProtocolConverterScript>();
 
+    // Smart Home Cloud-to-Cloud Integrations (Google Home, Alexa, SmartThings)
+    public DbSet<SmartHomeAccountLink> SmartHomeAccountLinks => Set<SmartHomeAccountLink>();
+    public DbSet<SmartHomeOAuthAuthorizationCode> SmartHomeOAuthAuthorizationCodes => Set<SmartHomeOAuthAuthorizationCode>();
+    public DbSet<SmartHomeRefreshToken> SmartHomeRefreshTokens => Set<SmartHomeRefreshToken>();
+
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
         base.OnModelCreating(modelBuilder);
@@ -427,6 +432,47 @@ public class ApplicationDbContext : DbContext, IUnitOfWork
             builder.Property(a => a.Username).HasMaxLength(100).IsRequired();
             builder.Property(a => a.Action).HasMaxLength(100).IsRequired();
             builder.HasIndex(a => new { a.TenantId, a.TimestampUtc });
+        });
+
+        // SmartHomeAccountLink Configuration (ITenantScoped -> tenant_isolation RLS)
+        modelBuilder.Entity<SmartHomeAccountLink>(builder =>
+        {
+            builder.ToTable("smart_home_account_links");
+            builder.HasKey(l => l.Id);
+            builder.Property(l => l.Provider).HasConversion<string>().HasMaxLength(32).IsRequired();
+            builder.Property(l => l.ExternalAgentUserId).HasMaxLength(100).IsRequired();
+            builder.Property(l => l.EventAccessTokenProtected).HasColumnType("text");
+            builder.Property(l => l.EventRefreshTokenProtected).HasColumnType("text");
+            builder.Property(l => l.EventEndpointUrl).HasMaxLength(512);
+            builder.HasIndex(l => new { l.TenantId, l.UserId, l.Provider }).IsUnique();
+            builder.HasIndex(l => new { l.TenantId, l.RevokedAtUtc });
+        });
+
+        // SmartHomeOAuthAuthorizationCode Configuration (single-use SHA-256 hash)
+        modelBuilder.Entity<SmartHomeOAuthAuthorizationCode>(builder =>
+        {
+            builder.ToTable("smart_home_oauth_codes");
+            builder.HasKey(c => c.Id);
+            builder.Property(c => c.ClientId).HasMaxLength(120).IsRequired();
+            builder.Property(c => c.CodeHash).HasMaxLength(64).IsRequired();
+            builder.Property(c => c.RedirectUri).HasMaxLength(1024).IsRequired();
+            builder.Property(c => c.Scope).HasMaxLength(256);
+            builder.Property(c => c.CodeChallenge).HasMaxLength(256);
+            builder.Property(c => c.CodeChallengeMethod).HasMaxLength(16);
+            builder.HasIndex(c => c.CodeHash).IsUnique();
+            builder.HasIndex(c => new { c.TenantId, c.AccountLinkId });
+        });
+
+        // SmartHomeRefreshToken Configuration (rotating SHA-256 hash)
+        modelBuilder.Entity<SmartHomeRefreshToken>(builder =>
+        {
+            builder.ToTable("smart_home_refresh_tokens");
+            builder.HasKey(t => t.Id);
+            builder.Property(t => t.ClientId).HasMaxLength(120).IsRequired();
+            builder.Property(t => t.TokenHash).HasMaxLength(64).IsRequired();
+            builder.Property(t => t.SecurityStampSnapshot).HasMaxLength(64).IsRequired();
+            builder.HasIndex(t => t.TokenHash).IsUnique();
+            builder.HasIndex(t => new { t.TenantId, t.AccountLinkId });
         });
 
         // ======================================================================

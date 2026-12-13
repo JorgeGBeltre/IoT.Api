@@ -33,6 +33,7 @@ public sealed class UpdateDeviceCommandHandler : IRequestHandler<UpdateDeviceCom
     private readonly IAuditLogRepository? _auditLogRepository;
     private readonly ITelemetryStore? _telemetryStore;
     private readonly IMqttPeerEndpointRegistry? _peerEndpointRegistry;
+    private readonly ISmartHomeStateReporter? _smartHomeStateReporter;
     private readonly IUnitOfWork _unitOfWork;
 
     public UpdateDeviceCommandHandler(
@@ -43,7 +44,8 @@ public sealed class UpdateDeviceCommandHandler : IRequestHandler<UpdateDeviceCom
         IStateCacheService? stateCache = null,
         IAuditLogRepository? auditLogRepository = null,
         ITelemetryStore? telemetryStore = null,
-        IMqttPeerEndpointRegistry? peerEndpointRegistry = null)
+        IMqttPeerEndpointRegistry? peerEndpointRegistry = null,
+        ISmartHomeStateReporter? smartHomeStateReporter = null)
     {
         _deviceRepository = deviceRepository;
         _unitOfWork = unitOfWork;
@@ -53,6 +55,7 @@ public sealed class UpdateDeviceCommandHandler : IRequestHandler<UpdateDeviceCom
         _auditLogRepository = auditLogRepository;
         _telemetryStore = telemetryStore;
         _peerEndpointRegistry = peerEndpointRegistry;
+        _smartHomeStateReporter = smartHomeStateReporter;
     }
 
     public async Task<Result<DeviceDto>> Handle(UpdateDeviceCommand request, CancellationToken cancellationToken)
@@ -202,6 +205,19 @@ public sealed class UpdateDeviceCommandHandler : IRequestHandler<UpdateDeviceCom
         }
 
         await _unitOfWork.SaveChangesAsync(cancellationToken);
+
+        if (_smartHomeStateReporter is not null &&
+            (request.Name is not null || request.Room is not null || request.DisplayAs is not null))
+        {
+            try
+            {
+                await _smartHomeStateReporter.RequestSyncForTenantAsync(device.TenantId, cancellationToken);
+            }
+            catch
+            {
+                // Best-effort RequestSync
+            }
+        }
 
         var cachedPos = _stateCache is not null
             ? await _stateCache.GetLatestPositionAsync(device.TenantId, device.Id, cancellationToken)

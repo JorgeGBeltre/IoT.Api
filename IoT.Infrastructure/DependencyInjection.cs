@@ -54,6 +54,9 @@ public static class DependencyInjection
         services.AddScoped<IPermissionService, Services.PermissionService>();
         services.AddScoped<IOtpRepository, OtpRepository>();
         services.AddScoped<IAuditLogRepository, AuditLogRepository>();
+        services.AddScoped<ISmartHomeRepository, SmartHomeRepository>();
+        services.AddScoped<ISmartHomeOAuthService, Services.SmartHomeOAuthService>();
+        services.AddScoped<ISmartHomeStateReporter, Services.SmartHomeProactiveReporter>();
 
         // Tenant Operations Repositories
         services.AddScoped<IEventQueryService, Services.EventQueryService>();
@@ -219,6 +222,11 @@ public static class DependencyInjection
                         throw;
                     }
                 }
+            });
+        services.AddHttpClient("SmartHomeCloudClient", c => c.Timeout = TimeSpan.FromSeconds(6))
+            .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
+            {
+                AllowAutoRedirect = false
             });
         services.AddSingleton<Http.HttpDeviceTransport>();
 

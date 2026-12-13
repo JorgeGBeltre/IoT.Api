@@ -69,6 +69,7 @@ public sealed class IngestTelemetryCommandHandler : IRequestHandler<IngestTeleme
     private readonly Protocols.ITenantConverterResolver? _converterResolver;
     private readonly IProtocolRegistry? _protocolRegistry;
     private readonly IDeviceApiKeyService? _apiKeyService;
+    private readonly ISmartHomeStateReporter? _smartHomeStateReporter;
 
     public IngestTelemetryCommandHandler(
         ICompositeProtocolAdapter protocolAdapter,
@@ -88,7 +89,8 @@ public sealed class IngestTelemetryCommandHandler : IRequestHandler<IngestTeleme
         IOutboundWebhookDispatcher? webhookDispatcher = null,
         Protocols.ITenantConverterResolver? converterResolver = null,
         IProtocolRegistry? protocolRegistry = null,
-        IDeviceApiKeyService? apiKeyService = null)
+        IDeviceApiKeyService? apiKeyService = null,
+        ISmartHomeStateReporter? smartHomeStateReporter = null)
     {
         _protocolAdapter = protocolAdapter;
         _deviceRepository = deviceRepository;
@@ -108,6 +110,7 @@ public sealed class IngestTelemetryCommandHandler : IRequestHandler<IngestTeleme
         _converterResolver = converterResolver;
         _protocolRegistry = protocolRegistry;
         _apiKeyService = apiKeyService;
+        _smartHomeStateReporter = smartHomeStateReporter;
     }
 
     public async Task<Result> Handle(IngestTelemetryCommand request, CancellationToken cancellationToken)
@@ -478,7 +481,8 @@ public sealed class IngestTelemetryCommandHandler : IRequestHandler<IngestTeleme
             }
         }
 
-        // 6. Store numeric metrics in JSONB historical table with MessageId
+        // 6. Store numeric metrics in JSONB historical table with MessageId + Redis State Shadow
+        IReadOnlyDictionary<string, double>? smartHomeDeltaMetrics = null;
         if (ev.NumericMetrics.Count > 0)
         {
             await _telemetryStore.StoreTelemetryMetricsAsync(
@@ -491,6 +495,16 @@ public sealed class IngestTelemetryCommandHandler : IRequestHandler<IngestTeleme
                 source: request.Source,
                 messageId: messageId,
                 cancellationToken: cancellationToken);
+
+            if (!isStaleHistorical)
+            {
+                smartHomeDeltaMetrics = await _stateCache.UpdateDeviceMetricsShadowAsync(
+                    device.TenantId,
+                    device.Id,
+                    ev.NumericMetrics,
+                    ev.RecordedAt,
+                    cancellationToken);
+            }
         }
 
         // 7. Update device last seen (server-observed ReceivedAt prevents device TZ skew from causing false Offline)
@@ -597,7 +611,27 @@ public sealed class IngestTelemetryCommandHandler : IRequestHandler<IngestTeleme
             }
         }
 
-        // 8. Real-time fleet notifications (SignalR stream)
+        // 8. Real-time fleet notifications (SignalR stream) + Smart Home Delta Push (Report State / ChangeReport)
+        if (_smartHomeStateReporter is not null &&
+            smartHomeDeltaMetrics is { Count: > 0 } &&
+            HasSmartHomeRelevantDelta(smartHomeDeltaMetrics))
+        {
+            try
+            {
+                await _smartHomeStateReporter.ReportStateDeltaAsync(
+                    device.TenantId,
+                    device.Id,
+                    smartHomeDeltaMetrics,
+                    isOnline: true,
+                    causeType: "PHYSICAL_INTERACTION",
+                    cancellationToken: cancellationToken);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Best-effort SmartHome state delta push failed for device {ChipId}", device.ChipId);
+            }
+        }
+
         if (_notificationService != null)
         {
             try
@@ -946,6 +980,26 @@ public sealed class IngestTelemetryCommandHandler : IRequestHandler<IngestTeleme
             "http" or "mqtt" or "external_mqtt" or "real" or "tcp" or "simulated" or "simulator" or "worker" => s,
             _ => "other"
         };
+    }
+
+    private static bool HasSmartHomeRelevantDelta(IReadOnlyDictionary<string, double> deltaMetrics)
+    {
+        foreach (var key in deltaMetrics.Keys)
+        {
+            if (key.StartsWith("switch_", StringComparison.OrdinalIgnoreCase) ||
+                key.StartsWith("relay", StringComparison.OrdinalIgnoreCase) ||
+                key.StartsWith("device_switch", StringComparison.OrdinalIgnoreCase) ||
+                key.EndsWith("_state_binary", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(key, "temperature", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(key, "gas_level", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(key, "level_percent", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(key, "power", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     internal static string EnsureJsonDocumentString(string? raw)

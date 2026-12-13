@@ -27,6 +27,7 @@ public sealed class DeleteDeviceCommandHandler : IRequestHandler<DeleteDeviceCom
     private readonly IFleetNotificationService? _notificationService;
     private readonly ITcpCommandGateway? _tcpCommandGateway;
     private readonly IStateCacheService? _stateCache;
+    private readonly ISmartHomeStateReporter? _smartHomeStateReporter;
 
     public DeleteDeviceCommandHandler(
         IDeviceRepository deviceRepository,
@@ -40,7 +41,8 @@ public sealed class DeleteDeviceCommandHandler : IRequestHandler<DeleteDeviceCom
         IUnlinkedDeviceRegistry? unlinkedDeviceRegistry = null,
         IFleetNotificationService? notificationService = null,
         ITcpCommandGateway? tcpCommandGateway = null,
-        IStateCacheService? stateCache = null)
+        IStateCacheService? stateCache = null,
+        ISmartHomeStateReporter? smartHomeStateReporter = null)
     {
         _deviceRepository = deviceRepository;
         _unitOfWork = unitOfWork;
@@ -54,6 +56,7 @@ public sealed class DeleteDeviceCommandHandler : IRequestHandler<DeleteDeviceCom
         _notificationService = notificationService;
         _tcpCommandGateway = tcpCommandGateway;
         _stateCache = stateCache;
+        _smartHomeStateReporter = smartHomeStateReporter;
     }
 
     public async Task<Result> Handle(DeleteDeviceCommand request, CancellationToken cancellationToken)
@@ -80,6 +83,18 @@ public sealed class DeleteDeviceCommandHandler : IRequestHandler<DeleteDeviceCom
             cancellationToken,
             _tcpCommandGateway,
             _stateCache);
+
+        if (result.IsSuccess && _smartHomeStateReporter is not null)
+        {
+            try
+            {
+                await _smartHomeStateReporter.RequestSyncForTenantAsync(request.TenantId, cancellationToken);
+            }
+            catch
+            {
+                // Best-effort RequestSync
+            }
+        }
 
         return result.IsSuccess ? Result.Success() : Result.Failure(result.Error);
     }

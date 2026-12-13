@@ -188,6 +188,21 @@ services:
       - Jwt__SecretKey=${JWT_SECRET:?JWT_SECRET es obligatorio}
       - Jwt__Issuer=${JWT_ISSUER:-IoT-SaaS-Platform}
       - Jwt__Audience=${JWT_AUDIENCE:-IoT-Frontend}
+      # Google OIDC Sign-In & Smart Home Cloud-to-Cloud Integrations (opt-in por variables de entorno)
+      - Authentication__Google__ClientId=${GOOGLE_WEB_CLIENT_ID:-}
+      - SmartHome__ConsentUiBaseUrl=${SMARTHOME_CONSENT_UI_BASE_URL:-}
+      - SmartHome__GoogleHome__ProjectId=${SMARTHOME_GOOGLE_PROJECT_ID:-}
+      - SmartHome__GoogleHome__ServiceAccountJsonPath=${SMARTHOME_GOOGLE_SA_JSON_PATH:-}
+      - SmartHome__Alexa__VendorId=${SMARTHOME_ALEXA_VENDOR_ID:-}
+      - SmartHome__Alexa__EventClientId=${SMARTHOME_ALEXA_EVENT_CLIENT_ID:-}
+      - SmartHome__Alexa__EventClientSecret=${SMARTHOME_ALEXA_EVENT_CLIENT_SECRET:-}
+      - SmartHome__Alexa__EventGatewayUrl=${SMARTHOME_ALEXA_EVENT_GATEWAY_URL:-https://api.amazonalexa.com/v3/events}
+      - SmartHome__Clients__GoogleHome__ClientId=${SMARTHOME_GOOGLE_OAUTH_CLIENT_ID:-iot-google-home}
+      - SmartHome__Clients__GoogleHome__ClientSecret=${SMARTHOME_GOOGLE_OAUTH_CLIENT_SECRET:-}
+      - SmartHome__Clients__Alexa__ClientId=${SMARTHOME_ALEXA_OAUTH_CLIENT_ID:-iot-alexa-skill}
+      - SmartHome__Clients__Alexa__ClientSecret=${SMARTHOME_ALEXA_OAUTH_CLIENT_SECRET:-}
+      - SmartHome__Clients__SmartThings__ClientId=${SMARTHOME_SMARTTHINGS_OAUTH_CLIENT_ID:-iot-smartthings}
+      - SmartHome__Clients__SmartThings__ClientSecret=${SMARTHOME_SMARTTHINGS_OAUTH_CLIENT_SECRET:-}
       # Contraseña inicial de administradores sembrados. OBLIGATORIA en producción:
       # si falta, el API falla al arrancar (no se autogenera ni se loguea ningún secreto).
       - Seed__AdminPassword=${SEED_ADMIN_PASSWORD:?SEED_ADMIN_PASSWORD es obligatorio en producción}
@@ -250,6 +265,9 @@ services:
       # El worker sólo ejecuta retención de datos. El broker MQTT y el gateway TCP
       # viven en iot-api (AddDeviceFacingGateways). No bindea 1883 ni 5023.
       - Mqtt__ExternalSubscriptionEnabled=false
+      - Jwt__SecretKey=${JWT_SECRET:?JWT_SECRET es obligatorio}
+      - SmartHome__GoogleHome__ServiceAccountJsonPath=${SMARTHOME_GOOGLE_SA_JSON_PATH:-}
+      - SmartHome__Alexa__EventGatewayUrl=${SMARTHOME_ALEXA_EVENT_GATEWAY_URL:-https://api.amazonalexa.com/v3/events}
       - Worker__HeartbeatFile=/tmp/worker-heartbeat
       - TZ=America/Santo_Domingo
     networks:
@@ -300,6 +318,29 @@ services:
       - Simulator__IntervalSeconds=4
     networks:
       - iot-network
+
+  # Túnel HTTPS saliente Cloudflare Tunnel (OPT-IN vía profile "smart-home" o "tunnel")
+  # Expone únicamente los endpoints web/API HTTPS para Google Home, Alexa y SmartThings sin abrir puertos del router ni exponer MQTT/Postgres/Redis.
+  iot-cloudflared:
+    profiles: ["smart-home", "tunnel"]
+    image: cloudflare/cloudflared:latest
+    container_name: iot-cloudflared-tunnel
+    restart: unless-stopped
+    depends_on:
+      iot-api:
+        condition: service_healthy
+    command: ["tunnel", "--no-autoupdate", "run"]
+    environment:
+      - TUNNEL_TOKEN=${CLOUDFLARE_TUNNEL_TOKEN:-}
+    networks:
+      - iot-network
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
 
 volumes:
   # Almacen OTA montado en /app/storage del contenedor iot-api, que corre como appuser
